@@ -31,8 +31,8 @@ use crate::color::Colorizer;
 use crate::exec::CommandExecutor;
 use crate::matcher::{ContentMatcher, Matcher};
 use crate::printer::{PrintConfig, PrinterHandle, Summary, write_record};
-use crate::statx::{SizeFilter, TimeFilter, parse_size_bytes};
 use crate::walker::{MatchRecord, WalkContext};
+use ftool_common::{SizeFilter, TimeFilter, parse_size_bytes};
 
 const DEFAULT_HASH_MAX_SIZE_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_THREADS: usize = 1024;

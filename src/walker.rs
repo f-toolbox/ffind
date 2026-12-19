@@ -19,7 +19,8 @@ use crate::exec::CommandExecutor;
 use crate::io_util::read_retry;
 use crate::matcher::{ContentMatcher, Matcher, RawType};
 use crate::printer::Summary;
-use crate::statx::{SizeFilter, TimeFilter, query_statx};
+use crate::statx::query_statx;
+use ftool_common::{SizeFilter, TimeFilter};
 
 const READ_BUF_SIZE: usize = 65536;
 

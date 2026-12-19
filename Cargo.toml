@@ -1,6 +1,6 @@
 [package]
 name = "ffind-rs"
-version = "0.5.2"
+version = "0.5.3"
 edition = "2024"
 rust-version = "1.88"
 description = "High-performance, multi-threaded file finder for Linux with gitignore support, fuzzy matching, and JSON streaming"
@@ -21,6 +21,7 @@ clap_complete = "4.6.12"
 crc32fast = "1.5.6"
 crossbeam-channel = "0.5.17"
 crossbeam-deque = "0.8.8"
+ftool-common = "0.1.0"
 globset = "0.4.22"
 ignore = "0.4.35"
 libc = "0.2.191"
@@ -36,3 +37,6 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[dev-dependencies]
+proptest = "1"

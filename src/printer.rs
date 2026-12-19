@@ -368,6 +368,36 @@ mod tests {
     }
 
     #[test]
+    fn test_json_output_for_arbitrary_path_bytes_is_valid_json() {
+        use proptest::prelude::*;
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        proptest!(|(bytes in proptest::collection::vec(any::<u8>(), 0..96))| {
+            let path = std::path::PathBuf::from(OsString::from_vec(bytes));
+            let record = MatchRecord {
+                path,
+                raw_type: RawType::File,
+                size: 7,
+                lines: None,
+                crc32: None,
+                sha256: None,
+                mtime_sec: 1,
+                mode: 0o100644,
+                is_exec: false,
+                uid: None,
+                score: 0,
+            };
+            let colorizer = Colorizer::new(crate::color::ColorMode::Never);
+            let mut output = Vec::new();
+            write_record(&mut output, &record, &colorizer, false, true, b'\n').unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&output).unwrap();
+            prop_assert!(value["path"].is_string());
+            prop_assert_eq!(value["type"].as_str(), Some("file"));
+        });
+    }
+
+    #[test]
     fn test_write_record_json_preserves_broken_pipe() {
         let record = MatchRecord {
             path: PathBuf::from("src/main.rs"),

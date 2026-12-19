@@ -1442,3 +1442,18 @@ fn test_pattern_with_slash_uses_explicit_path() {
     assert!(stdout.contains("./src/main.rs"), "{stdout}");
     assert!(!stdout.contains("other/main.rs"), "{stdout}");
 }
+
+#[test]
+fn test_symlink_follow_nested_and_mutual_cycles_terminate() {
+    let dir = TempTestDir::new("symlink_cycles_nested");
+    let a = dir.create_dir("a");
+    let b = dir.create_dir("a/b");
+    dir.create_file("a/b/deep_target.txt", b"target");
+    symlink(&a, b.join("to_a")).unwrap();
+    symlink(&b, a.join("self_b")).unwrap();
+    symlink(".", b.join("self_dot")).unwrap();
+
+    let (stdout, _, success) = run_ffind(&["-L", "deep_target.txt"], &dir.path);
+    assert!(success);
+    assert!(stdout.contains("deep_target.txt"), "{stdout}");
+}

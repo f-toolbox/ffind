@@ -4,7 +4,15 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions use
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.5.3] - 2026-12-19
+
+### Added
+
+- Shared byte-size and time/date parsing through `ftool-common` 0.1.0.
+- Property tests for JSON streaming of arbitrary path bytes and nested/mutual
+  symlink-cycle traversal coverage.
+- CI coverage reporting (`cargo-llvm-cov`), `cargo-machete`, and `cargo-deny`
+  checks.
 
 ### Changed
 
