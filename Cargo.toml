@@ -1,6 +1,6 @@
 [package]
 name = "ffind-rs"
-version = "0.5.3"
+version = "0.5.4"
 edition = "2024"
 rust-version = "1.88"
 description = "High-performance, multi-threaded file finder for Linux with gitignore support, fuzzy matching, and JSON streaming"
@@ -40,3 +40,12 @@ strip = true
 
 [dev-dependencies]
 proptest = "1"
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/ffind-v{ version }-x86_64-linux.tar.gz"
+bin-dir = "ffind-v{ version }-x86_64-linux/ffind"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-unknown-linux-musl]
+pkg-url = "{ repo }/releases/download/v{ version }/ffind-v{ version }-x86_64-linux-musl.tar.gz"
+bin-dir = "ffind-v{ version }-x86_64-linux-musl/ffind"

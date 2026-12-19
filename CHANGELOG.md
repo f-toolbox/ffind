@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions use
 [Semantic Versioning](https://semver.org/).
 
+## [0.5.4] - 2026-12-19
+
+### Added
+
+- `cargo binstall` metadata for prebuilt GNU and musl x86_64 Linux archives.
+- Unified `SHA256SUMS` release manifest; release builds now use `--locked`
+  and verify every per-archive checksum before uploading.
+
 ## [0.5.3] - 2026-12-19
 
 ### Added

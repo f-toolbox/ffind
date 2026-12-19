@@ -59,17 +59,19 @@ hyperfine --warmup 3 'ffind -e h /usr/include' 'fd -e h "" /usr/include' 'find /
 Static and dynamically linked builds for x86_64 Linux are attached to every [GitHub Release](https://github.com/f-toolbox/ffind/releases/latest):
 
 ```bash
-curl -LO https://github.com/f-toolbox/ffind/releases/latest/download/ffind-v0.5.3-x86_64-linux-musl.tar.gz
-tar -xzf ffind-v0.5.3-x86_64-linux-musl.tar.gz
+curl -LO https://github.com/f-toolbox/ffind/releases/latest/download/ffind-v0.5.4-x86_64-linux-musl.tar.gz
+tar -xzf ffind-v0.5.4-x86_64-linux-musl.tar.gz
 install -m 755 ffind-*-x86_64-linux-musl/ffind ~/.local/bin/
 ```
 
-The `-musl` build is fully static and runs on any x86_64 Linux without runtime dependencies. Every tarball has a `.sha256` checksum next to it.
+The `-musl` build is fully static and runs on any x86_64 Linux without runtime dependencies. Every tarball has a `.sha256` checksum next to it, and each release includes a combined `SHA256SUMS` manifest.
 
 ### Install from crates.io
 
 ```bash
 cargo install ffind-rs
+# or install the prebuilt x86_64 Linux binary
+cargo binstall ffind-rs
 ```
 The binary is installed as `ffind`.
 

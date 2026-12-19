@@ -27,7 +27,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Build
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Package
         run: |
@@ -55,6 +55,12 @@ jobs:
         with:
           merge-multiple: true
           path: dist
+
+      - name: Verify and merge checksums
+        run: |
+          cd dist
+          sha256sum -c *.tar.gz.sha256
+          sha256sum *.tar.gz | sort -k2 > SHA256SUMS
 
       - name: Attach to release
         env:
