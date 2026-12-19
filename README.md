@@ -70,7 +70,7 @@ The `-musl` build is fully static and runs on any x86_64 Linux without runtime d
 
 ```bash
 cargo install ffind-rs
-# or install the prebuilt x86_64 Linux binary
+# or install the prebuilt x86_64 Linux binary (requires cargo-binstall)
 cargo binstall ffind-rs
 ```
 The binary is installed as `ffind`.
