@@ -1,0 +1,17 @@
+{
+  "date": "2026-12-16",
+  "tool": "ffind",
+  "environment": "Linux x86_64, warm cache, hyperfine --warmup 3",
+  "scenarios": {
+    "substring_usr_share_300k_files": {
+      "ffind_ms": 16.4,
+      "fd_ms": 51.3,
+      "find_ms": 181.0
+    },
+    "extension_usr_include_h": {
+      "ffind_ms": 11.1,
+      "fd_ms": 13.9,
+      "find_ms": 28.0
+    }
+  }
+}
