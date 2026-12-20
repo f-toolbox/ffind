@@ -95,7 +95,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install filesystem tools
-        run: sudo apt-get update && sudo apt-get install -y btrfs-progs e2fsprogs acl attr
+        run: sudo apt-get update && sudo apt-get install -y btrfs-progs e2fsprogs acl attr ntfs-3g exfatprogs dosfstools xfsprogs
       - name: Run filesystem matrix
         env:
           FS_MATRIX_REQUIRE: "1"

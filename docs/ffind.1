@@ -10,7 +10,11 @@ searches directory trees using work-stealing threads, direct
 .BR getdents64 (2)
 directory reads, and lazy
 .BR statx (2)
-metadata queries. It honors root and nested
+metadata queries with an
+.BR fstatat (2)
+fallback when
+.BR statx (2)
+is unavailable. It honors root and nested
 .B .gitignore
 files, skips common VCS and build directories by default, and supports
 substring, exact, glob, regex, fuzzy, content, metadata, and hash filters.

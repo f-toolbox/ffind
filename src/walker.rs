@@ -66,19 +66,42 @@ pub struct WalkContext {
 struct AncestorNode {
     dev: u64,
     ino: u64,
+    canonical: Option<Box<Path>>,
     parent: Option<Arc<AncestorNode>>,
 }
 
 impl AncestorNode {
-    fn contains(&self, dev: u64, ino: u64) -> bool {
+    fn contains(&self, dev: u64, ino: u64, canonical: Option<&Path>) -> bool {
         let mut current = Some(self);
-        while let Some(node) = current {
-            if node.dev == dev && node.ino == ino {
-                return true;
+        if ino == 0 {
+            let Some(canonical) = canonical else {
+                return false;
+            };
+            while let Some(node) = current {
+                if node.canonical.as_deref() == Some(canonical) {
+                    return true;
+                }
+                current = node.parent.as_deref();
             }
-            current = node.parent.as_deref();
+        } else {
+            while let Some(node) = current {
+                if node.ino != 0 && node.dev == dev && node.ino == ino {
+                    return true;
+                }
+                current = node.parent.as_deref();
+            }
         }
         false
+    }
+}
+
+fn ancestor_canonical(path: &Path, meta: &std::fs::Metadata) -> Option<Box<Path>> {
+    if meta.ino() == 0 {
+        std::fs::canonicalize(path)
+            .ok()
+            .map(PathBuf::into_boxed_path)
+    } else {
+        None
     }
 }
 
@@ -458,7 +481,10 @@ fn is_smart_ignored(name: &[u8]) -> bool {
             | b"__pycache__"
             | b".gradle"
             | b".cargo"
-    )
+            | b"lost+found"
+    ) || name.eq_ignore_ascii_case(b"$RECYCLE.BIN")
+        || name.eq_ignore_ascii_case(b"System Volume Information")
+        || name.eq_ignore_ascii_case(b"$Extend")
 }
 
 fn is_virtual_fs(name: &[u8]) -> bool {
@@ -645,6 +671,7 @@ pub fn walk(cli: &Cli, ctx: WalkContext, sender: Sender<MatchRecord>) -> Result<
             Some(Arc::new(AncestorNode {
                 dev: meta.dev(),
                 ino: meta.ino(),
+                canonical: ancestor_canonical(&root_path, &meta),
                 parent: None,
             }))
         } else {
@@ -862,13 +889,16 @@ pub fn walk(cli: &Cli, ctx: WalkContext, sender: Sender<MatchRecord>) -> Result<
                                         if let Ok(dir_meta) = std::fs::metadata(&child_path) {
                                             let dev = dir_meta.dev();
                                             let ino = dir_meta.ino();
-                                            if ancestors.contains(dev, ino) {
+                                            let canonical =
+                                                ancestor_canonical(&child_path, &dir_meta);
+                                            if ancestors.contains(dev, ino, canonical.as_deref()) {
                                                 should_descend = false;
                                                 None
                                             } else {
                                                 Some(Arc::new(AncestorNode {
                                                     dev,
                                                     ino,
+                                                    canonical,
                                                     parent: Some(Arc::clone(ancestors)),
                                                 }))
                                             }
@@ -1088,5 +1118,51 @@ mod tests {
     fn test_parse_root_list_empty() {
         assert!(parse_root_list(b"").is_empty());
         assert!(parse_root_list(b"\n\r\n").is_empty());
+    }
+
+    #[test]
+    fn test_ancestor_zero_inode_uses_canonical_fallback() {
+        let root = AncestorNode {
+            dev: 1,
+            ino: 0,
+            canonical: Some(PathBuf::from("/a").into_boxed_path()),
+            parent: None,
+        };
+        assert!(!root.contains(1, 0, None));
+        assert!(root.contains(1, 0, Some(Path::new("/a"))));
+        assert!(!root.contains(1, 0, Some(Path::new("/b"))));
+        assert!(!root.contains(1, 0, Some(Path::new("/a/sub"))));
+    }
+
+    #[test]
+    fn test_ancestor_nonzero_inode_ignores_canonical() {
+        let root = AncestorNode {
+            dev: 1,
+            ino: 42,
+            canonical: None,
+            parent: None,
+        };
+        assert!(root.contains(1, 42, None));
+        assert!(!root.contains(1, 0, None));
+        assert!(!root.contains(1, 43, Some(Path::new("/a"))));
+    }
+
+    #[test]
+    fn test_smart_ignores_include_filesystem_metadata_dirs() {
+        for name in [
+            &b"lost+found"[..],
+            b"$RECYCLE.BIN",
+            b"$recycle.bin",
+            b"System Volume Information",
+            b"$Extend",
+        ] {
+            assert!(
+                is_smart_ignored(name),
+                "should ignore {:?}",
+                String::from_utf8_lossy(name)
+            );
+        }
+        assert!(!is_smart_ignored(b"src"));
+        assert!(!is_smart_ignored(b"Recycle"));
     }
 }

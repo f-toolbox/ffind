@@ -12,8 +12,8 @@ Designed as a fast, modern alternative to `find` with work-stealing concurrency,
 ## Features
 
 - **Work-Stealing Concurrency:** Parallel directory traversal powered by `crossbeam-deque` and thread pools scaled to CPU cores (configurable with `-j, --threads`).
-- **Direct Syscalls:** Uses Linux `getdents64` directly instead of libc `readdir` wrappers; lazy `statx` calls only when metadata filters or long listings are requested.
-- **Hierarchical .gitignore & Smart Defaults:** Automatically respects root and nested `.gitignore` files plus extra `--ignore-file` rule sets, while ignoring VCS folders (`.git`, `.hg`, `.svn`), dependency and cache trees (`node_modules`, `target`, `.cargo`, `.gradle`, `.cache`, `__pycache__`), and virtual filesystems (`/proc`, `/sys`, `/dev`, `/run`) unless `--no-ignore` is passed. `--no-smart-ignore` disables only the built-in name list and keeps `.gitignore` handling.
+- **Direct Syscalls:** Uses Linux `getdents64` directly instead of libc `readdir` wrappers; lazy `statx` calls only when metadata filters or long listings are requested, with automatic `fstatat` fallback on kernels or filesystems where `statx` is unavailable.
+- **Hierarchical .gitignore & Smart Defaults:** Automatically respects root and nested `.gitignore` files plus extra `--ignore-file` rule sets, while ignoring VCS folders (`.git`, `.hg`, `.svn`), dependency and cache trees (`node_modules`, `target`, `.cargo`, `.gradle`, `.cache`, `__pycache__`), filesystem metadata directories (`lost+found`, `$RECYCLE.BIN`, `System Volume Information`, `$Extend`), and virtual filesystems (`/proc`, `/sys`, `/dev`, `/run`) unless `--no-ignore` is passed. `--no-smart-ignore` disables only the built-in name list and keeps `.gitignore` handling.
 - **Cycle-Safe Symlink Following:** Follow symbolic links (`-L, --follow`) with lock-free ancestor cycle detection, preventing infinite directory recursion.
 - **Absolute Paths & JSON Streaming:** Output absolute paths (`-a, --absolute-path`) and streaming JSON objects (`--json`) for automated pipelines and AI agent workflows.
 - **Root Lists:** Read search roots from a file or stdin with `--files-from` (newline-separated by default; NUL-separated input is also accepted and preserves newlines in names).
@@ -60,8 +60,8 @@ hyperfine --warmup 3 'ffind -e h /usr/include' 'fd -e h "" /usr/include' 'find /
 Static and dynamically linked builds for x86_64 Linux are attached to every [GitHub Release](https://github.com/f-toolbox/ffind/releases/latest):
 
 ```bash
-curl -LO https://github.com/f-toolbox/ffind/releases/latest/download/ffind-v0.6.0-x86_64-linux-musl.tar.gz
-tar -xzf ffind-v0.6.0-x86_64-linux-musl.tar.gz
+curl -LO https://github.com/f-toolbox/ffind/releases/latest/download/ffind-v0.6.1-x86_64-linux-musl.tar.gz
+tar -xzf ffind-v0.6.1-x86_64-linux-musl.tar.gz
 install -m 755 ffind-*-x86_64-linux-musl/ffind ~/.local/bin/
 ```
 
@@ -85,8 +85,12 @@ paru -S ffind-rs-bin    # prebuilt binary from GitHub Releases
 
 ### Prerequisites
 
-- Linux kernel >= 4.11 (with `statx` support)
+- Linux kernel with `getdents64` and `fstatat` (`statx` is used when available, with `fstatat` fallback)
 - Rust 1.88+ (Edition 2024)
+
+### Filesystem compatibility
+
+Works on native Linux filesystems (ext4, btrfs, XFS, tmpfs) and non-native or FUSE mounts such as NTFS (`ntfs3`, `ntfs-3g`), exFAT, and VFAT. Entries reporting `DT_UNKNOWN` are typed through `fstatat`, `statx` failures fall back to `fstatat`, `O_NOATIME` rejections retry without it, and symlink-cycle detection falls back to canonical paths when a filesystem reports inode `0`. `scripts/fs-matrix.sh` exercises these filesystems in CI alongside nested mount and root checks.
 
 ### Build from source
 
@@ -193,7 +197,7 @@ The `-x/--exact`, `-g/--glob`, `-r/--regex`, and `-z/--fuzzy` modes are mutually
 | `-m, --max-depth <NUM>` | Maximum depth of matched entries (start point is depth 0, like `find -maxdepth`) | `ffind -m 2` |
 | `-H, --hidden` | Include hidden files and directories | `ffind -H` |
 | `--no-ignore` | Do not skip ignored directories or `.gitignore` entries; explicit `--ignore-file` rules still apply |
-| `--no-smart-ignore` | Do not apply the built-in smart ignore list (`node_modules`, `target`, …); `.gitignore` files are still honored | `ffind --no-smart-ignore` |
+| `--no-smart-ignore` | Do not apply the built-in smart ignore list (`node_modules`, `target`, `lost+found`, `$RECYCLE.BIN`, …); `.gitignore` files are still honored | `ffind --no-smart-ignore` |
 | `--ignore-file <PATH>` | Additional gitignore-syntax rules from `PATH` (repeatable), evaluated after the root `.gitignore`; still honored with `--no-ignore` | `ffind --ignore-file .gitignore.extra` |
 | `--one-file-system` | Do not cross filesystem boundaries (`xdev`) | `ffind --one-file-system /` |
 

@@ -79,6 +79,130 @@ for fs in tmpfs ext4 btrfs; do
   umount_fs "$SRC"
 done
 
+for module in ntfs3 exfat xfs fuse; do
+  sudo modprobe "$module" >/dev/null 2>&1 || true
+done
+
+COMPAT_TESTED=()
+
+test_compat_fs() {
+  local fs=$1
+  local img="$BASE/$fs.img" mnt="$BASE/mnt-$fs"
+  local mkfs_cmd="" type="$fs" mount_opts="" size="128M"
+  case "$fs" in
+    ntfs3)
+      mkfs_cmd="mkfs.ntfs -F -Q"
+      mount_opts="uid=$(id -u),gid=$(id -g),umask=022"
+      ;;
+    ntfs-3g)
+      type="ntfs-3g"
+      mkfs_cmd="mkfs.ntfs -F -Q"
+      mount_opts="uid=$(id -u),gid=$(id -g),umask=022"
+      ;;
+    exfat)
+      mkfs_cmd="mkfs.exfat"
+      mount_opts="uid=$(id -u),gid=$(id -g),umask=022"
+      ;;
+    vfat)
+      mkfs_cmd="mkfs.vfat"
+      mount_opts="uid=$(id -u),gid=$(id -g),umask=022"
+      ;;
+    xfs)
+      mkfs_cmd="mkfs.xfs -f"
+      size="512M"
+      ;;
+    *)
+      echo "unknown compat fs: $fs" >&2
+      exit 1
+      ;;
+  esac
+
+  local mkfs_bin=${mkfs_cmd%% *}
+  if ! command -v "$mkfs_bin" >/dev/null 2>&1; then
+    echo "skip $fs: $mkfs_bin is not installed" >&2
+    return 0
+  fi
+  truncate -s "$size" "$img"
+  if ! $mkfs_cmd "$img" >/dev/null 2>&1; then
+    echo "skip $fs: $mkfs_cmd failed" >&2
+    return 0
+  fi
+  mkdir -p "$mnt"
+  if ! sudo mount -t "$type" -o "loop${mount_opts:+,$mount_opts}" "$img" "$mnt" >/dev/null 2>&1; then
+    echo "skip $fs: mount -t $type is unavailable" >&2
+    return 0
+  fi
+  MOUNTS+=("$mnt")
+  sudo chown "$(id -u):$(id -g)" "$mnt" 2>/dev/null || true
+
+  local tree="$mnt/tree"
+  mkdir -p "$tree/sub/deep" "$tree/empty-dir" "$tree/System Volume Information"
+  printf 'alpha\nbeta\n' > "$tree/file.txt"
+  printf 'rust\n' > "$tree/sub/deep/MAIN.RS"
+  : > "$tree/zero.bin"
+  printf 'ignored\n' > "$tree/System Volume Information/tracking.txt"
+
+  local symlink_ok=0
+  if ln -s sub "$tree/link" 2>/dev/null; then
+    symlink_ok=1
+    ln -s .. "$tree/sub/up" 2>/dev/null || true
+  fi
+
+  local out
+  out=$("$FFIND_BIN" --json -e rs "$tree")
+  grep -q '"type":"file"' <<<"$out"
+  grep -q 'MAIN.RS' <<<"$out"
+
+  out=$("$FFIND_BIN" --json -t d -m 2 deep "$tree")
+  grep -q '"type":"directory"' <<<"$out"
+
+  out=$("$FFIND_BIN" --json txt "$tree")
+  grep -q 'file.txt' <<<"$out"
+  if grep -q 'tracking.txt' <<<"$out"; then
+    echo "error: $fs: smart ignore did not skip System Volume Information" >&2
+    exit 1
+  fi
+
+  out=$("$FFIND_BIN" --json --hash --hash-algo sha256 -e rs "$tree")
+  local expected_sha
+  expected_sha=$(printf 'rust\n' | sha256sum | awk '{print $1}')
+  grep -q "$expected_sha" <<<"$out"
+
+  out=$("$FFIND_BIN" --json --lines -e rs "$tree")
+  grep -q '"lines":1' <<<"$out"
+
+  out=$("$FFIND_BIN" --json --empty "$tree")
+  grep -q 'zero.bin' <<<"$out"
+  grep -q 'empty-dir' <<<"$out"
+
+  out=$("$FFIND_BIN" --json --size +5 file "$tree")
+  grep -q 'file.txt' <<<"$out"
+
+  out=$("$FFIND_BIN" --json --owner "$(id -u)" file "$tree")
+  grep -q 'file.txt' <<<"$out"
+
+  printf 'tree\n' > "$BASE/$fs.roots"
+  out=$(cd "$mnt" && "$FFIND_BIN" --json --files-from "$BASE/$fs.roots" -e rs)
+  grep -q 'MAIN.RS' <<<"$out"
+
+  if [ "$symlink_ok" -eq 1 ]; then
+    out=$(timeout 20 "$FFIND_BIN" -L -e rs "$tree")
+    grep -q 'MAIN.RS' <<<"$out"
+  fi
+
+  out=$("$FFIND_BIN" -l -m 3 "" "$tree")
+  grep -q 'MAIN.RS' <<<"$out"
+
+  echo "$fs ok" >&2
+  COMPAT_TESTED+=("$fs")
+  sudo umount "$mnt" 2>/dev/null || true
+}
+
+for fs in ntfs3 ntfs-3g exfat vfat xfs; do
+  log "compat: $fs"
+  test_compat_fs "$fs"
+done
+
 log "matrix: root-owned files + one-file-system (ext4 with nested tmpfs)"
 mount_fs ext4 "$SRC"
 TREE="$SRC/tree"
@@ -103,4 +227,4 @@ echo "one-file-system skip ok" >&2
 umount_fs "$TREE2/mnt"
 umount_fs "$SRC"
 
-echo "filesystem matrix passed: ext4/tmpfs/btrfs, normal user + root" >&2
+echo "filesystem matrix passed: ext4/tmpfs/btrfs + ${COMPAT_TESTED[*]:-no optional fs}, normal user + root" >&2

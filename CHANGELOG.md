@@ -4,6 +4,25 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions use
 [Semantic Versioning](https://semver.org/).
 
+## [0.6.1] - 2026-12-20
+
+### Added
+
+- Filesystem compatibility hardening for NTFS (`ntfs3` and `ntfs-3g`/FUSE),
+  exFAT, VFAT, XFS, and other Linux filesystems:
+  - `statx` failures fall back to `fstatat`; both syscalls retry on `EINTR`.
+  - Directory opens retry without `O_NOATIME` on `EPERM`, `EINVAL`,
+    `EOPNOTSUPP`, and `ENOSYS`; `getdents64` retries on `EINTR`.
+  - Symlink cycle detection handles filesystems reporting inode `0` by
+    comparing canonical paths instead of false-matching every directory.
+  - Smart ignores now skip NTFS metadata directories (`$RECYCLE.BIN`,
+    `System Volume Information`, `$Extend`) and `lost+found`; use
+    `--no-smart-ignore` to include them.
+- `scripts/fs-matrix.sh` now also exercises NTFS3, `ntfs-3g`, exFAT, VFAT, and
+  XFS — nested traversal, case-insensitive extensions, JSON metadata, hashing,
+  line counts, empty/size/owner filters, `--files-from`, `-l`, and
+  symlink-cycle following where supported.
+
 ## [0.6.0] - 2026-12-20
 
 ### Added

@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use std::ffi::CString;
+use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
@@ -11,45 +12,89 @@ pub struct FileMeta {
     pub uid: u32,
 }
 
+#[allow(clippy::unnecessary_cast)]
+fn meta_from_stat(stat: &libc::stat) -> FileMeta {
+    let mode = stat.st_mode as u32;
+    FileMeta {
+        size: stat.st_size as u64,
+        mtime_sec: stat.st_mtime as i64,
+        mode,
+        is_executable: (mode & 0o111) != 0,
+        uid: stat.st_uid,
+    }
+}
+
+fn query_fstatat(path: &Path, follow_symlinks: bool) -> Result<FileMeta> {
+    let path_bytes = path.as_os_str().as_bytes();
+    let c_path = CString::new(path_bytes).context("path contains null byte")?;
+    let flags = if follow_symlinks {
+        0
+    } else {
+        libc::AT_SYMLINK_NOFOLLOW
+    };
+    let mut stat_buf: libc::stat = unsafe { std::mem::zeroed() };
+
+    loop {
+        // # Safety: c_path is a valid null-terminated C string and stat_buf is valid.
+        let res = unsafe { libc::fstatat(libc::AT_FDCWD, c_path.as_ptr(), &mut stat_buf, flags) };
+        if res == 0 {
+            return Ok(meta_from_stat(&stat_buf));
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(error).context("fstatat syscall failed");
+    }
+}
+
 pub fn query_statx(path: &Path, follow_symlinks: bool) -> Result<FileMeta> {
     let path_bytes = path.as_os_str().as_bytes();
     let c_path = CString::new(path_bytes).context("path contains null byte")?;
 
     let mask = libc::STATX_MODE | libc::STATX_SIZE | libc::STATX_MTIME | libc::STATX_UID;
-
     let flags = if follow_symlinks {
         0
     } else {
         libc::AT_SYMLINK_NOFOLLOW
     };
 
-    let mut statx_buf: libc::statx = unsafe { std::mem::zeroed() };
-    // # Safety: c_path is a valid null-terminated C string and statx_buf pointer is aligned and valid.
-    let res = unsafe {
-        libc::syscall(
-            libc::SYS_statx,
-            libc::AT_FDCWD,
-            c_path.as_ptr(),
-            flags,
-            mask,
-            &mut statx_buf as *mut libc::statx,
-        )
-    };
+    loop {
+        let mut statx_buf: libc::statx = unsafe { std::mem::zeroed() };
+        // # Safety: c_path is a valid null-terminated C string and statx_buf is valid.
+        let res = unsafe {
+            libc::syscall(
+                libc::SYS_statx,
+                libc::AT_FDCWD,
+                c_path.as_ptr(),
+                flags,
+                mask,
+                &mut statx_buf as *mut libc::statx,
+            )
+        };
 
-    if res != 0 {
-        return Err(std::io::Error::last_os_error()).context("statx syscall failed");
+        if res == 0 {
+            let mode = statx_buf.stx_mode as u32;
+            let is_executable = (mode & 0o111) != 0;
+            return Ok(FileMeta {
+                size: statx_buf.stx_size,
+                mtime_sec: statx_buf.stx_mtime.tv_sec,
+                mode,
+                is_executable,
+                uid: statx_buf.stx_uid,
+            });
+        }
+
+        let statx_error = io::Error::last_os_error();
+        if statx_error.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return query_fstatat(path, follow_symlinks).map_err(|fallback_error| {
+            anyhow::anyhow!(
+                "statx failed ({statx_error}); fstatat fallback failed: {fallback_error}"
+            )
+        });
     }
-
-    let mode = statx_buf.stx_mode as u32;
-    let is_executable = (mode & 0o111) != 0;
-
-    Ok(FileMeta {
-        size: statx_buf.stx_size,
-        mtime_sec: statx_buf.stx_mtime.tv_sec,
-        mode,
-        is_executable,
-        uid: statx_buf.stx_uid,
-    })
 }
 
 #[cfg(test)]
@@ -62,5 +107,43 @@ mod tests {
         assert!(meta.size > 0);
         assert!(meta.mtime_sec > 0);
         assert!(meta.mode > 0);
+    }
+
+    #[test]
+    fn test_query_fstatat_matches_statx() {
+        let direct = query_fstatat(Path::new("Cargo.toml"), false).unwrap();
+        let statx = query_statx(Path::new("Cargo.toml"), false).unwrap();
+        assert_eq!(direct.size, statx.size);
+        assert_eq!(direct.mtime_sec, statx.mtime_sec);
+        assert_eq!(direct.mode, statx.mode);
+        assert_eq!(direct.is_executable, statx.is_executable);
+        assert_eq!(direct.uid, statx.uid);
+    }
+
+    #[test]
+    fn test_query_fstatat_symlink_follow() {
+        let base = std::env::temp_dir().join(format!("ffind_statx_link_{}", std::process::id()));
+        let _ = std::fs::remove_file(&base);
+        let target = base.with_extension("target");
+        let _ = std::fs::remove_file(&target);
+        std::fs::write(&target, b"x").unwrap();
+        std::os::unix::fs::symlink(&target, &base).unwrap();
+
+        let no_follow = query_fstatat(&base, false).unwrap();
+        assert_eq!(no_follow.mode & libc::S_IFMT, libc::S_IFLNK);
+        let follow = query_fstatat(&base, true).unwrap();
+        assert_eq!(follow.mode & libc::S_IFMT, libc::S_IFREG);
+
+        let _ = std::fs::remove_file(&base);
+        let _ = std::fs::remove_file(&target);
+    }
+
+    #[test]
+    fn test_query_statx_missing_file_falls_back_to_error() {
+        let err = match query_statx(Path::new("/nonexistent/ffind-statx-probe"), false) {
+            Ok(_) => panic!("missing file must fail"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("fstatat fallback failed"), "{err}");
     }
 }

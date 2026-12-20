@@ -40,7 +40,13 @@ impl DirectoryReader {
         let mut fd = unsafe { libc::open(c_path.as_ptr(), flags) };
         if fd < 0 {
             let last_error = std::io::Error::last_os_error();
-            if last_error.raw_os_error() == Some(libc::EPERM) {
+            if matches!(
+                last_error.raw_os_error(),
+                Some(libc::EPERM)
+                    | Some(libc::EINVAL)
+                    | Some(libc::EOPNOTSUPP)
+                    | Some(libc::ENOSYS)
+            ) {
                 let fallback_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
                 // # Safety: c_path is a valid null-terminated C string.
                 fd = unsafe { libc::open(c_path.as_ptr(), fallback_flags) };
@@ -81,7 +87,11 @@ impl DirectoryReader {
             };
 
             if nread < 0 {
-                return Err(std::io::Error::last_os_error()).context("getdents64 syscall failed");
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error).context("getdents64 syscall failed");
             }
 
             if nread == 0 {
@@ -141,17 +151,23 @@ fn resolve_unknown_type(dir_fd: libc::c_int, name: &[u8]) -> RawType {
     };
 
     let mut stat_buf: libc::stat = unsafe { std::mem::zeroed() };
-    // # Safety: dir_fd is a valid directory descriptor and c_name is null-terminated.
-    let res = unsafe {
-        libc::fstatat(
-            dir_fd,
-            c_name.as_ptr(),
-            &mut stat_buf,
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    };
-
-    if res != 0 {
+    loop {
+        // # Safety: dir_fd is a valid directory descriptor and c_name is null-terminated.
+        let res = unsafe {
+            libc::fstatat(
+                dir_fd,
+                c_name.as_ptr(),
+                &mut stat_buf,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if res == 0 {
+            break;
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
         return RawType::Other;
     }
 
@@ -187,5 +203,26 @@ mod tests {
 
         assert!(found_cargo_toml);
         assert!(found_src);
+    }
+
+    #[test]
+    fn test_resolve_unknown_type_fstatat_fallback() {
+        let c_dir = CString::new(".").unwrap();
+        let fd = unsafe {
+            libc::open(
+                c_dir.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        assert!(fd >= 0);
+        assert_eq!(resolve_unknown_type(fd, b"Cargo.toml"), RawType::File);
+        assert_eq!(resolve_unknown_type(fd, b"src"), RawType::Directory);
+        assert_eq!(
+            resolve_unknown_type(fd, b"does-not-exist-ffind"),
+            RawType::Other
+        );
+        unsafe {
+            libc::close(fd);
+        }
     }
 }

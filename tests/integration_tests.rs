@@ -1609,3 +1609,36 @@ fn test_files_from_conflicts_with_explicit_path_and_tree() {
         "{stderr}"
     );
 }
+
+#[test]
+fn test_smart_ignores_filesystem_metadata_dirs() {
+    let dir = TempTestDir::new("smart_fs_metadata");
+    dir.create_file("workspace.txt", b"keep");
+    dir.create_file("lost+found/orphan.txt", b"x");
+    dir.create_file("$RECYCLE.BIN/old.txt", b"x");
+    dir.create_file("System Volume Information/tracking.txt", b"x");
+    dir.create_file("$Extend/metadata.txt", b"x");
+
+    let (stdout, stderr, success) = run_ffind(&["txt"], &dir.path);
+    assert!(success, "{stderr}");
+    assert!(stdout.contains("workspace.txt"), "{stdout}");
+    for ignored in [
+        "lost+found",
+        "$RECYCLE.BIN",
+        "System Volume Information",
+        "$Extend",
+    ] {
+        assert!(
+            !stdout.contains(ignored),
+            "{ignored} should be ignored: {stdout}"
+        );
+    }
+
+    let (stdout_all, stderr_all, success_all) = run_ffind(&["--no-smart-ignore", "txt"], &dir.path);
+    assert!(success_all, "{stderr_all}");
+    assert!(stdout_all.contains("workspace.txt"));
+    assert!(stdout_all.contains("old.txt"));
+    assert!(stdout_all.contains("tracking.txt"));
+    assert!(stdout_all.contains("orphan.txt"));
+    assert!(stdout_all.contains("metadata.txt"));
+}
