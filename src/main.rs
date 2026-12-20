@@ -19,7 +19,6 @@ use crossbeam_channel::bounded;
 use std::cmp::Reverse;
 use std::ffi::CString;
 use std::io::{self, BufWriter, Write};
-use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -135,16 +134,6 @@ fn main() -> Result<()> {
     };
 
     let root_path = cli.path.clone().unwrap_or_else(|| PathBuf::from("."));
-    let root_dev = if cli.one_file_system {
-        let meta_res = if cli.follow {
-            std::fs::metadata(&root_path)
-        } else {
-            std::fs::symlink_metadata(&root_path)
-        };
-        meta_res.ok().map(|m| m.dev())
-    } else {
-        None
-    };
 
     let colorizer = Arc::new(Colorizer::new(cli.color));
     let executor = cli
@@ -206,7 +195,6 @@ fn main() -> Result<()> {
         time_filter,
         owners: resolve_owner(&cli.owner)?,
         exclude,
-        root_dev,
         executor: inline_executor,
         exec_failures: Arc::clone(&exec_failures),
         exec_summary: exec_summary.clone(),

@@ -1,4 +1,4 @@
-.TH FFIND 1 "2026-12-16" "ffind" "User Commands"
+.TH FFIND 1 "2026-12-20" "ffind" "User Commands"
 .SH NAME
 ffind \- high-performance multi-threaded file finder for Linux
 .SH SYNOPSIS
@@ -19,6 +19,24 @@ A bare positional word is always the pattern. To choose another search root,
 pass \fB.\fR, \fB..\fR, \fB/\fR, or any path containing a slash. With
 .BR \-\-full\-path ,
 pass an explicit path such as \fB.\fR when the pattern contains a slash.
+.SH SEARCH ROOTS
+By default, the search root is the current directory or an explicit positional
+.IR PATH .
+Relative roots resolve against the current working directory.
+.TP
+.BI \-\-files\-from " PATH"
+Read search root paths from
+.IR PATH ,
+one per line, or from standard input when
+.I PATH
+is
+.BR \- .
+Input containing NUL bytes is parsed as NUL-separated instead of
+newline-separated, preserving names that contain newlines. Blank entries are
+skipped. Cannot be combined with an explicit positional
+.I PATH
+or with
+.BR \-\-tree .
 .SH MATCHING OPTIONS
 .TP
 .BR \-s ", " \-\-case-sensitive
@@ -204,6 +222,9 @@ Stream SHA-256 hashes for duplicate hunting.
 .TP
 .B ffind -t f,l --exec-batch ls -l {}
 List files and symlinks in batches.
+.TP
+.B printf 'src\ntests\n' | ffind --files-from - -e rs
+Search multiple roots read from standard input.
 .SH ENVIRONMENT
 .TP
 .B NO_COLOR

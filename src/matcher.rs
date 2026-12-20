@@ -457,6 +457,7 @@ mod tests {
         Cli {
             pattern: None,
             path: Some(PathBuf::from(".")),
+            files_from: None,
             entry_type: Vec::new(),
             extension: Vec::new(),
             contains: None,

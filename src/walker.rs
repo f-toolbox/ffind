@@ -1,5 +1,6 @@
-use std::ffi::OsStr;
-use std::os::unix::ffi::OsStrExt;
+use std::ffi::{OsStr, OsString};
+use std::io::Read;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -7,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use crossbeam_channel::Sender;
 use crossbeam_deque::{Injector, Stealer, Worker};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
@@ -46,7 +47,6 @@ pub struct WalkContext {
     pub time_filter: Option<TimeFilter>,
     pub owners: Option<Arc<Vec<u32>>>,
     pub exclude: Arc<Vec<Vec<u8>>>,
-    pub root_dev: Option<u64>,
     pub executor: Option<Arc<CommandExecutor>>,
     pub exec_failures: Arc<Mutex<Option<anyhow::Error>>>,
     pub exec_summary: Option<Arc<Mutex<Summary>>>,
@@ -87,6 +87,8 @@ struct DirTask {
     depth: usize,
     gitignores: Arc<Vec<Gitignore>>,
     ancestors: Option<Arc<AncestorNode>>,
+    root_dev: Option<u64>,
+    root_is_fs_root: bool,
 }
 
 /// Registers a match and returns whether it may be emitted.
@@ -470,6 +472,54 @@ fn is_dir_empty(path: &Path) -> bool {
     read_dir.next().is_none()
 }
 
+fn parse_root_list(data: &[u8]) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if data.contains(&0) {
+        for entry in data.split(|byte| *byte == 0) {
+            if !entry.is_empty() {
+                roots.push(PathBuf::from(OsString::from_vec(entry.to_vec())));
+            }
+        }
+    } else {
+        for line in data.split(|byte| *byte == b'\n') {
+            let entry = line.strip_suffix(b"\r").unwrap_or(line);
+            if !entry.is_empty() {
+                roots.push(PathBuf::from(OsString::from_vec(entry.to_vec())));
+            }
+        }
+    }
+    roots
+}
+
+fn read_root_list(source: &Path) -> Result<Vec<PathBuf>> {
+    let data = if source == Path::new("-") {
+        let mut buffer = Vec::new();
+        std::io::stdin()
+            .lock()
+            .read_to_end(&mut buffer)
+            .context("failed to read search roots from stdin")?;
+        buffer
+    } else {
+        std::fs::read(source)
+            .with_context(|| format!("cannot read files-from '{}'", source.display()))?
+    };
+    Ok(parse_root_list(&data))
+}
+
+fn resolve_roots(cli: &Cli) -> Result<Vec<PathBuf>> {
+    let mut roots = match &cli.files_from {
+        Some(source) => read_root_list(source)?,
+        None => vec![cli.path.clone().unwrap_or_else(|| PathBuf::from("."))],
+    };
+    if cli.files_from.is_some() && cli.absolute_path {
+        for root in &mut roots {
+            *root = std::path::absolute(&*root)
+                .with_context(|| format!("cannot resolve path '{}'", root.display()))?;
+        }
+    }
+    Ok(roots)
+}
+
 pub fn walk(cli: &Cli, ctx: WalkContext, sender: Sender<MatchRecord>) -> Result<()> {
     let thread_count = cli.threads.unwrap_or_else(|| {
         std::thread::available_parallelism()
@@ -477,30 +527,7 @@ pub fn walk(cli: &Cli, ctx: WalkContext, sender: Sender<MatchRecord>) -> Result<
             .unwrap_or(4)
     });
 
-    let root_path = cli
-        .path
-        .clone()
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
-    let meta = if ctx.follow {
-        std::fs::metadata(&root_path)?
-    } else {
-        std::fs::symlink_metadata(&root_path)?
-    };
-    let raw_type = if meta.is_dir() {
-        RawType::Directory
-    } else if meta.is_file() {
-        RawType::File
-    } else if meta.is_symlink() {
-        RawType::Symlink
-    } else {
-        RawType::Other
-    };
-
-    // Detect the filesystem root by identity so `.` from `/` behaves like `/`.
-    let root_is_fs_root = meta.is_dir()
-        && std::fs::metadata("/")
-            .map(|root_meta| root_meta.dev() == meta.dev() && root_meta.ino() == meta.ino())
-            .unwrap_or(false);
+    let roots = resolve_roots(cli)?;
 
     let walker_limit = if cli.sort.is_some() || cli.exec_batch.is_some() || cli.tree {
         None
@@ -536,76 +563,111 @@ pub fn walk(cli: &Cli, ctx: WalkContext, sender: Sender<MatchRecord>) -> Result<
         sender: &sender,
     };
 
-    // `.`, `..` and `/` have no file name, but they are still valid start
-    // points and must behave like `find` with `-maxdepth 0`.
-    let root_name = root_path
-        .file_name()
-        .unwrap_or_else(|| root_path.as_os_str());
-    let match_score = ctx.matcher.matches_with_path(
-        root_name.as_bytes(),
-        root_path.as_os_str().as_bytes(),
-        raw_type,
-    );
-
-    if let Some(mut stats) = root_evaluator.evaluate(
-        match_score,
-        raw_type,
-        &root_path,
-        0,
-        meta.permissions().mode(),
-    ) && root_sink.acquire()
-    {
-        root_evaluator.fill_heavy(&mut stats, raw_type, &root_path);
-        root_sink.emit(&root_path, raw_type, stats);
-    }
-
-    if !meta.is_dir() {
-        return Ok(());
-    }
-
-    let mut initial_stack = Vec::new();
-    if !cli.no_ignore {
-        let root_gi_file = root_path.join(".gitignore");
-        if root_gi_file.is_file() {
-            let mut builder = GitignoreBuilder::new(&root_path);
-            let _ = builder.add(root_gi_file);
-            if let Ok(gi) = builder.build() {
-                initial_stack.push(gi);
-            }
+    let mut root_entries = Vec::with_capacity(roots.len());
+    for root_path in roots {
+        let meta = if ctx.follow {
+            std::fs::metadata(&root_path)
+        } else {
+            std::fs::symlink_metadata(&root_path)
         }
+        .with_context(|| format!("cannot access search root '{}'", root_path.display()))?;
+        let raw_type = if meta.is_dir() {
+            RawType::Directory
+        } else if meta.is_file() {
+            RawType::File
+        } else if meta.is_symlink() {
+            RawType::Symlink
+        } else {
+            RawType::Other
+        };
+        let root_is_fs_root = meta.is_dir()
+            && std::fs::metadata("/")
+                .map(|fs_root| fs_root.dev() == meta.dev() && fs_root.ino() == meta.ino())
+                .unwrap_or(false);
+        root_entries.push((root_path, meta, raw_type, root_is_fs_root));
     }
-    for ignore_file in &cli.ignore_file {
-        let mut builder = GitignoreBuilder::new(&root_path);
-        if let Some(err) = builder.add(ignore_file) {
-            return Err(anyhow::anyhow!(
-                "cannot read ignore file '{}': {err}",
-                ignore_file.display()
-            ));
-        }
-        let gi = builder.build().map_err(|err| {
-            anyhow::anyhow!("invalid ignore file '{}': {err}", ignore_file.display())
-        })?;
-        initial_stack.push(gi);
-    }
-    let initial_gitignores = Arc::new(initial_stack);
-
-    let initial_ancestors = if ctx.follow {
-        Some(Arc::new(AncestorNode {
-            dev: meta.dev(),
-            ino: meta.ino(),
-            parent: None,
-        }))
-    } else {
-        None
-    };
 
     let injector = Arc::new(Injector::<DirTask>::new());
-    injector.push(DirTask {
-        path: root_path,
-        depth: 0,
-        gitignores: initial_gitignores,
-        ancestors: initial_ancestors,
-    });
+    for (root_path, meta, raw_type, root_is_fs_root) in root_entries {
+        // `.`, `..` and `/` have no file name, but they are still valid start
+        // points and must behave like `find` with `-maxdepth 0`.
+        let root_name = root_path
+            .file_name()
+            .unwrap_or_else(|| root_path.as_os_str());
+        let match_score = ctx.matcher.matches_with_path(
+            root_name.as_bytes(),
+            root_path.as_os_str().as_bytes(),
+            raw_type,
+        );
+
+        if let Some(mut stats) = root_evaluator.evaluate(
+            match_score,
+            raw_type,
+            &root_path,
+            0,
+            meta.permissions().mode(),
+        ) && root_sink.acquire()
+        {
+            root_evaluator.fill_heavy(&mut stats, raw_type, &root_path);
+            root_sink.emit(&root_path, raw_type, stats);
+        }
+
+        if !meta.is_dir() || cli.max_depth == Some(0) {
+            continue;
+        }
+
+        let mut initial_stack = Vec::new();
+        if !cli.no_ignore {
+            let root_gi_file = root_path.join(".gitignore");
+            if root_gi_file.is_file() {
+                let mut builder = GitignoreBuilder::new(&root_path);
+                let _ = builder.add(root_gi_file);
+                if let Ok(gi) = builder.build() {
+                    initial_stack.push(gi);
+                }
+            }
+        }
+        for ignore_file in &cli.ignore_file {
+            let mut builder = GitignoreBuilder::new(&root_path);
+            if let Some(err) = builder.add(ignore_file) {
+                return Err(anyhow::anyhow!(
+                    "cannot read ignore file '{}': {err}",
+                    ignore_file.display()
+                ));
+            }
+            let gi = builder.build().map_err(|err| {
+                anyhow::anyhow!("invalid ignore file '{}': {err}", ignore_file.display())
+            })?;
+            initial_stack.push(gi);
+        }
+
+        let initial_ancestors = if ctx.follow {
+            Some(Arc::new(AncestorNode {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                parent: None,
+            }))
+        } else {
+            None
+        };
+
+        injector.push(DirTask {
+            path: root_path,
+            depth: 0,
+            gitignores: Arc::new(initial_stack),
+            ancestors: initial_ancestors,
+            root_dev: if cli.one_file_system {
+                Some(meta.dev())
+            } else {
+                None
+            },
+            root_is_fs_root,
+        });
+    }
+
+    if injector.is_empty() {
+        return Ok(());
+    }
 
     let mut workers = Vec::with_capacity(thread_count);
     let mut stealers = Vec::with_capacity(thread_count);
@@ -635,7 +697,6 @@ pub fn walk(cli: &Cli, ctx: WalkContext, sender: Sender<MatchRecord>) -> Result<
         let exclude = Arc::clone(&ctx.exclude);
         let sender = sender.clone();
         let match_counter = Arc::clone(&ctx.match_counter);
-        let root_dev = ctx.root_dev;
         let follow = ctx.follow;
         let filters = filters.clone();
         let hidden = cli.hidden;
@@ -679,9 +740,16 @@ pub fn walk(cli: &Cli, ctx: WalkContext, sender: Sender<MatchRecord>) -> Result<
                             was_active = true;
                         }
 
-                        let task_path = task.path;
-                        let next_depth = task.depth + 1;
-                        let skip_virtual_fs = task.depth == 0 && root_is_fs_root;
+                        let DirTask {
+                            path: task_path,
+                            depth: task_depth,
+                            gitignores: task_gitignores,
+                            ancestors: task_ancestors,
+                            root_dev,
+                            root_is_fs_root,
+                        } = task;
+                        let next_depth = task_depth + 1;
+                        let skip_virtual_fs = task_depth == 0 && root_is_fs_root;
 
                         let read_result = reader.read_entries(&task_path, |entry| {
                             if stop_flag.load(Ordering::Relaxed) {
@@ -756,8 +824,8 @@ pub fn walk(cli: &Cli, ctx: WalkContext, sender: Sender<MatchRecord>) -> Result<
                                 return Ok(());
                             }
 
-                            if !task.gitignores.is_empty() {
-                                for gi in task.gitignores.iter().rev() {
+                            if !task_gitignores.is_empty() {
+                                for gi in task_gitignores.iter().rev() {
                                     match gi.matched_path_or_any_parents(&child_path, is_directory)
                                     {
                                         ignore::Match::Whitelist(_) => break,
@@ -790,7 +858,7 @@ pub fn walk(cli: &Cli, ctx: WalkContext, sender: Sender<MatchRecord>) -> Result<
                                 if can_recurse {
                                     let mut should_descend = true;
 
-                                    let child_ancestors = if let Some(ancestors) = &task.ancestors {
+                                    let child_ancestors = if let Some(ancestors) = &task_ancestors {
                                         if let Ok(dir_meta) = std::fs::metadata(&child_path) {
                                             let dev = dir_meta.dev();
                                             let ino = dir_meta.ino();
@@ -827,7 +895,7 @@ pub fn walk(cli: &Cli, ctx: WalkContext, sender: Sender<MatchRecord>) -> Result<
                                     }
 
                                     if should_descend {
-                                        let mut child_gitignores = Arc::clone(&task.gitignores);
+                                        let mut child_gitignores = Arc::clone(&task_gitignores);
                                         if !no_ignore {
                                             let child_gi_file = child_path.join(".gitignore");
                                             if child_gi_file.is_file() {
@@ -847,6 +915,8 @@ pub fn walk(cli: &Cli, ctx: WalkContext, sender: Sender<MatchRecord>) -> Result<
                                             depth: next_depth,
                                             gitignores: child_gitignores,
                                             ancestors: child_ancestors,
+                                            root_dev,
+                                            root_is_fs_root,
                                         });
                                     }
                                 }
@@ -987,5 +1057,36 @@ mod tests {
         assert_eq!(evaluator.count_lines(&path), Some(0));
 
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_parse_root_list_newline_and_crlf() {
+        let roots = parse_root_list(b"alpha\r\n\nbeta\ngamma");
+        assert_eq!(
+            roots,
+            vec![
+                PathBuf::from("alpha"),
+                PathBuf::from("beta"),
+                PathBuf::from("gamma")
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_root_list_nul_keeps_newlines_in_names() {
+        let roots = parse_root_list(b"one\0two\nline\0\0");
+        assert_eq!(
+            roots,
+            vec![
+                PathBuf::from("one"),
+                PathBuf::from(OsString::from_vec(b"two\nline".to_vec()))
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_root_list_empty() {
+        assert!(parse_root_list(b"").is_empty());
+        assert!(parse_root_list(b"\n\r\n").is_empty());
     }
 }

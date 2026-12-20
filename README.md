@@ -16,6 +16,7 @@ Designed as a fast, modern alternative to `find` with work-stealing concurrency,
 - **Hierarchical .gitignore & Smart Defaults:** Automatically respects root and nested `.gitignore` files plus extra `--ignore-file` rule sets, while ignoring VCS folders (`.git`, `.hg`, `.svn`), dependency and cache trees (`node_modules`, `target`, `.cargo`, `.gradle`, `.cache`, `__pycache__`), and virtual filesystems (`/proc`, `/sys`, `/dev`, `/run`) unless `--no-ignore` is passed. `--no-smart-ignore` disables only the built-in name list and keeps `.gitignore` handling.
 - **Cycle-Safe Symlink Following:** Follow symbolic links (`-L, --follow`) with lock-free ancestor cycle detection, preventing infinite directory recursion.
 - **Absolute Paths & JSON Streaming:** Output absolute paths (`-a, --absolute-path`) and streaming JSON objects (`--json`) for automated pipelines and AI agent workflows.
+- **Root Lists:** Read search roots from a file or stdin with `--files-from` (newline-separated by default; NUL-separated input is also accepted and preserves newlines in names).
 - **Zero-Allocation Fuzzy Engine:** $O(N)$ greedy subsequence matching with word boundary bonuses and consecutive match weighting (`-z`, `--fuzzy`), sorted by relevance score by default. For ASCII names the hot path stays on stack buffers; names with non-ASCII bytes allocate one lowercase copy for Unicode-correct folding.
 - **Fast Extension Filtering:** Match single or multiple file extensions (`-e, --extension rs,toml`) case-insensitively, without allocating for names that are already lowercase.
 - **Flexible Pattern Matching:** Substring, exact match (`-x`), globs (`-g`), regular expressions (`-r`), full-path matching (`-p, --full-path`), and file content inspection (`-C`).
@@ -59,8 +60,8 @@ hyperfine --warmup 3 'ffind -e h /usr/include' 'fd -e h "" /usr/include' 'find /
 Static and dynamically linked builds for x86_64 Linux are attached to every [GitHub Release](https://github.com/f-toolbox/ffind/releases/latest):
 
 ```bash
-curl -LO https://github.com/f-toolbox/ffind/releases/latest/download/ffind-v0.5.4-x86_64-linux-musl.tar.gz
-tar -xzf ffind-v0.5.4-x86_64-linux-musl.tar.gz
+curl -LO https://github.com/f-toolbox/ffind/releases/latest/download/ffind-v0.6.0-x86_64-linux-musl.tar.gz
+tar -xzf ffind-v0.6.0-x86_64-linux-musl.tar.gz
 install -m 755 ffind-*-x86_64-linux-musl/ffind ~/.local/bin/
 ```
 
@@ -134,6 +135,10 @@ ffind --json -m 1
 
 # Follow directory symlinks
 ffind -L target.txt
+
+# Search roots listed in a file or on stdin
+ffind --files-from roots.txt -e rs --sort name
+printf 'src\ntests\n' | ffind --files-from - -e rs
 ```
 
 Positional arguments: a bare word is always the search pattern. To select a
@@ -142,6 +147,15 @@ different search root, pass `.`, `..`, `/`, or any path containing a `/`
 when the pattern itself contains `/`; for example `ffind -p "src/main" .`.
 
 ## Usage & Options
+
+### Input Roots
+
+By default `ffind` searches `.` or an explicit positional `PATH`. Relative roots
+are resolved against the current working directory.
+
+| Flag | Description | Example |
+|------|-------------|---------|
+| `--files-from <PATH>` | Read search roots from `PATH` (`-` for stdin). Entries are newline-separated, or NUL-separated when the input contains NUL bytes (preserving newlines in names); blank entries are skipped. Conflicts with an explicit positional `PATH` and `--tree` | `printf 'src\ntests\n' | ffind --files-from - -e rs` |
 
 ### Matching Modes
 

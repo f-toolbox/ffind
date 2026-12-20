@@ -4,6 +4,18 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions use
 [Semantic Versioning](https://semver.org/).
 
+## [0.6.0] - 2026-12-20
+
+### Added
+
+- `--files-from <PATH>` reads search roots from a file or stdin (`-`). Input is
+  newline-separated by default, or NUL-separated when it contains NUL bytes so
+  root names with newlines are preserved; blank entries are skipped. Conflicts
+  with an explicit positional `PATH` and `--tree`.
+- Unit and integration coverage for newline/CRLF/NUL root lists, stdin lists,
+  mixed file and directory roots, empty lists, absolute paths, `--max-depth 0`,
+  missing list files, and flag conflicts.
+
 ## [0.5.4] - 2026-12-19
 
 ### Added

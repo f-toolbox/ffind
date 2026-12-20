@@ -43,8 +43,11 @@ pub struct Cli {
     #[arg(value_name = "PATTERN")]
     pub pattern: Option<String>,
 
-    #[arg(value_name = "PATH")]
+    #[arg(value_name = "PATH", conflicts_with = "files_from")]
     pub path: Option<PathBuf>,
+
+    #[arg(long = "files-from", value_name = "PATH")]
+    pub files_from: Option<PathBuf>,
 
     #[arg(short = 't', long = "type", value_name = "TYPE", value_delimiter = ',')]
     pub entry_type: Vec<EntryType>,
@@ -180,7 +183,7 @@ pub struct Cli {
 
     #[arg(
         long = "tree",
-        conflicts_with_all = ["json", "long", "print0", "exec", "exec_batch"]
+        conflicts_with_all = ["json", "long", "print0", "exec", "exec_batch", "files_from"]
     )]
     pub tree: bool,
 
@@ -212,22 +215,24 @@ impl Cli {
         // A bare word is always the pattern, even if a directory with that
         // name exists. Paths are explicit: `.`, `..`, `/`, or anything with a
         // separator. This keeps behavior stable across repositories.
-        if self.path.is_none() {
-            let pattern_is_path = self
-                .pattern
-                .as_deref()
-                .is_some_and(|p| p == "." || p == ".." || p == "/" || p.contains('/'));
-            if pattern_is_path {
-                self.path = self.pattern.take().map(PathBuf::from);
-            } else {
-                self.path = Some(PathBuf::from("."));
+        if self.files_from.is_none() {
+            if self.path.is_none() {
+                let pattern_is_path = self
+                    .pattern
+                    .as_deref()
+                    .is_some_and(|p| p == "." || p == ".." || p == "/" || p.contains('/'));
+                if pattern_is_path {
+                    self.path = self.pattern.take().map(PathBuf::from);
+                } else {
+                    self.path = Some(PathBuf::from("."));
+                }
             }
-        }
-        if self.absolute_path
-            && let Some(path) = &self.path
-            && let Ok(abs) = std::path::absolute(path)
-        {
-            self.path = Some(abs);
+            if self.absolute_path
+                && let Some(path) = &self.path
+                && let Ok(abs) = std::path::absolute(path)
+            {
+                self.path = Some(abs);
+            }
         }
         if self.fuzzy && self.sort.is_none() {
             self.sort = Some(SortBy::Score);

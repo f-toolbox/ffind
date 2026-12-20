@@ -1457,3 +1457,155 @@ fn test_symlink_follow_nested_and_mutual_cycles_terminate() {
     assert!(success);
     assert!(stdout.contains("deep_target.txt"), "{stdout}");
 }
+
+fn run_ffind_with_stdin(args: &[&str], cwd: &Path, input: &[u8]) -> (String, String, bool) {
+    let bin = env!("CARGO_BIN_EXE_ffind");
+    let mut child = Command::new(bin)
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to execute ffind binary");
+    child
+        .stdin
+        .take()
+        .expect("stdin pipe")
+        .write_all(input)
+        .expect("write stdin");
+    let output = child.wait_with_output().expect("wait for ffind");
+    (
+        String::from_utf8_lossy(&output.stdout).to_string(),
+        String::from_utf8_lossy(&output.stderr).to_string(),
+        output.status.success(),
+    )
+}
+
+#[test]
+fn test_files_from_reads_relative_roots() {
+    let dir = TempTestDir::new("files_from_roots");
+    dir.create_file("alpha/hit.txt", b"a");
+    dir.create_file("beta/hit.txt", b"b");
+    dir.create_file("gamma/miss.txt", b"c");
+    fs::write(dir.path.join("roots.txt"), b"alpha\r\n\nbeta\r\n").unwrap();
+
+    let (stdout, stderr, success) = run_ffind(&["--files-from", "roots.txt", "hit"], &dir.path);
+    assert!(success, "{stderr}");
+    let mut lines: Vec<&str> = stdout.lines().collect();
+    lines.sort();
+    assert_eq!(lines, vec!["alpha/hit.txt", "beta/hit.txt"]);
+}
+
+#[test]
+fn test_files_from_reads_stdin() {
+    let dir = TempTestDir::new("files_from_stdin");
+    dir.create_file("alpha/hit.txt", b"a");
+    dir.create_file("beta/hit.txt", b"b");
+    dir.create_file("gamma/hit.txt", b"c");
+
+    let (stdout, stderr, success) =
+        run_ffind_with_stdin(&["--files-from", "-", "hit"], &dir.path, b"alpha\nbeta\n");
+    assert!(success, "{stderr}");
+    let mut lines: Vec<&str> = stdout.lines().collect();
+    lines.sort();
+    assert_eq!(lines, vec!["alpha/hit.txt", "beta/hit.txt"]);
+}
+
+#[test]
+fn test_files_from_nul_separated_roots_keep_newlines() {
+    let dir = TempTestDir::new("files_from_nul");
+    dir.create_file("alpha/hit.txt", b"a");
+    dir.create_file("odd\nname/inside.txt", b"b");
+    fs::write(dir.path.join("roots.nul"), b"alpha\0odd\nname\0").unwrap();
+
+    let (stdout, stderr, success) = run_ffind(&["--files-from", "roots.nul", "txt"], &dir.path);
+    assert!(success, "{stderr}");
+    assert!(stdout.contains("alpha/hit.txt"), "{stdout:?}");
+    assert!(stdout.contains("odd\nname/inside.txt"), "{stdout:?}");
+}
+
+#[test]
+fn test_files_from_mixed_file_and_directory_roots() {
+    let dir = TempTestDir::new("files_from_mixed");
+    dir.create_file("single.txt", b"a");
+    dir.create_file("tree/nested.txt", b"b");
+    dir.create_file("tree/skip.bin", b"c");
+    fs::write(dir.path.join("roots.txt"), b"single.txt\ntree\n").unwrap();
+
+    let (stdout, stderr, success) = run_ffind(&["--files-from", "roots.txt", "txt"], &dir.path);
+    assert!(success, "{stderr}");
+    let mut lines: Vec<&str> = stdout.lines().collect();
+    lines.sort();
+    assert_eq!(lines, vec!["single.txt", "tree/nested.txt"]);
+}
+
+#[test]
+fn test_files_from_empty_list_returns_no_matches() {
+    let dir = TempTestDir::new("files_from_empty");
+    dir.create_file("a.txt", b"a");
+    fs::write(dir.path.join("roots.txt"), b"\n\r\n").unwrap();
+
+    let (stdout, stderr, success) = run_ffind(&["--files-from", "roots.txt", "txt"], &dir.path);
+    assert!(success, "{stderr}");
+    assert!(stdout.is_empty(), "unexpected output: {stdout:?}");
+}
+
+#[test]
+fn test_files_from_absolute_paths_and_max_depth_zero() {
+    let dir = TempTestDir::new("files_from_abs_depth");
+    dir.create_file("alpha/hit.txt", b"a");
+    dir.create_file("beta/hit.txt", b"b");
+    fs::write(dir.path.join("roots.txt"), b"alpha\nbeta\n").unwrap();
+
+    let (stdout, stderr, success) =
+        run_ffind(&["--files-from", "roots.txt", "-a", "hit"], &dir.path);
+    assert!(success, "{stderr}");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "{stdout:?}");
+    for line in lines {
+        assert!(line.starts_with('/'), "{line}");
+        assert!(line.ends_with("/hit.txt"), "{line}");
+    }
+
+    let (stdout, stderr, success) = run_ffind(
+        &["--files-from", "roots.txt", "--max-depth", "0"],
+        &dir.path,
+    );
+    assert!(success, "{stderr}");
+    let mut lines: Vec<&str> = stdout.lines().collect();
+    lines.sort();
+    assert_eq!(lines, vec!["alpha", "beta"]);
+}
+
+#[test]
+fn test_files_from_missing_file_fails() {
+    let dir = TempTestDir::new("files_from_missing");
+    dir.create_file("a.txt", b"a");
+
+    let (_, stderr, success) = run_ffind(&["--files-from", "missing.list", "txt"], &dir.path);
+    assert!(!success);
+    assert!(stderr.contains("cannot read files-from"), "{stderr}");
+}
+
+#[test]
+fn test_files_from_conflicts_with_explicit_path_and_tree() {
+    let dir = TempTestDir::new("files_from_conflicts");
+    dir.create_file("alpha/hit.txt", b"a");
+    fs::write(dir.path.join("roots.txt"), b"alpha\n").unwrap();
+
+    let (_, stderr, success) = run_ffind(&["--files-from", "roots.txt", "hit", "alpha"], &dir.path);
+    assert!(!success);
+    assert!(
+        stderr.contains("cannot be used with") || stderr.contains("--files-from"),
+        "{stderr}"
+    );
+
+    let (_, stderr, success) =
+        run_ffind(&["--files-from", "roots.txt", "--tree", "hit"], &dir.path);
+    assert!(!success);
+    assert!(
+        stderr.contains("cannot be used with") || stderr.contains("--files-from"),
+        "{stderr}"
+    );
+}
