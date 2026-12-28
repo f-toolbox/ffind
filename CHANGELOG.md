@@ -4,6 +4,29 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions use
 [Semantic Versioning](https://semver.org/).
 
+## [0.7.0] - 2026-12-28
+
+### Added
+
+- `--stream` emits matches as they are discovered instead of collecting them
+  for sorting. It overrides the implicit score sort of `-z/--fuzzy`, so fuzzy
+  searches stream output immediately; conflicts with `--sort`, `--tree`, and
+  `--exec-batch`.
+
+### Changed
+
+- Faster traversal on NTFS, FUSE, and other latency-bound filesystems:
+  - directory entries are read into a reusable per-worker buffer before
+    matching;
+  - `.gitignore` presence is detected from directory listings instead of
+    issuing an extra `stat` per directory;
+  - metadata queries for matched entries use `statx`/`fstatat` relative to the
+    open directory descriptor;
+  - path construction for non-matching files is deferred until a match or
+    directory descent needs it;
+  - `O_NOATIME` fallback is remembered per worker, and unknown entry types are
+    resolved through a stack buffer.
+
 ## [0.6.1] - 2026-12-20
 
 ### Added

@@ -124,6 +124,9 @@ pub struct Cli {
     #[arg(short = 'z', long = "fuzzy")]
     pub fuzzy: bool,
 
+    #[arg(long = "stream", conflicts_with_all = ["sort", "tree", "exec_batch"])]
+    pub stream: bool,
+
     #[arg(long = "summary")]
     pub summary: bool,
 
@@ -234,7 +237,7 @@ impl Cli {
                 self.path = Some(abs);
             }
         }
-        if self.fuzzy && self.sort.is_none() {
+        if self.fuzzy && self.sort.is_none() && !self.stream {
             self.sort = Some(SortBy::Score);
         }
     }

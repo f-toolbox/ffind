@@ -15,12 +15,12 @@ use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use std::sync::Mutex;
 
 use crate::cli::{Cli, HashAlgorithm};
-use crate::dirent::DirectoryReader;
+use crate::dirent::{DirBuffer, DirectoryReader};
 use crate::exec::CommandExecutor;
 use crate::io_util::read_retry;
 use crate::matcher::{ContentMatcher, Matcher, RawType};
 use crate::printer::Summary;
-use crate::statx::query_statx;
+use crate::statx::{FileMeta, query_statx, query_statx_at};
 use ftool_common::{SizeFilter, TimeFilter};
 
 const READ_BUF_SIZE: usize = 65536;
@@ -153,6 +153,20 @@ struct EntryFilters {
     follow: bool,
 }
 
+enum StatSource<'a> {
+    Path(&'a Path),
+    At { dir_fd: libc::c_int, name: &'a [u8] },
+}
+
+impl StatSource<'_> {
+    fn query(&self, follow_symlinks: bool) -> Result<FileMeta> {
+        match self {
+            Self::Path(path) => query_statx(path, follow_symlinks),
+            Self::At { dir_fd, name } => query_statx_at(*dir_fd, name, follow_symlinks),
+        }
+    }
+}
+
 struct EntryStats {
     score: i32,
     size: u64,
@@ -247,6 +261,7 @@ impl EntryEvaluator {
         match_score: Option<i32>,
         raw_type: RawType,
         path: &Path,
+        stat_source: StatSource<'_>,
         depth: usize,
         initial_mode: u32,
     ) -> Option<EntryStats> {
@@ -282,7 +297,7 @@ impl EntryEvaluator {
             || self.filters.owners.is_some()
         {
             let follow_metadata = self.filters.follow && raw_type != RawType::Symlink;
-            match query_statx(path, follow_metadata) {
+            match stat_source.query(follow_metadata) {
                 Ok(file_meta) => {
                     size = file_meta.size;
                     mtime_sec = file_meta.mtime_sec;
@@ -491,6 +506,19 @@ fn is_virtual_fs(name: &[u8]) -> bool {
     matches!(name, b"proc" | b"sys" | b"dev" | b"run")
 }
 
+fn dir_has_gitignore(path: &Path, entries: &DirBuffer) -> bool {
+    entries.entries().any(|entry| {
+        entry.name == b".gitignore"
+            && match entry.raw_type {
+                RawType::File => true,
+                RawType::Symlink => std::fs::metadata(path.join(".gitignore"))
+                    .map(|meta| meta.is_file())
+                    .unwrap_or(false),
+                _ => false,
+            }
+    })
+}
+
 fn is_dir_empty(path: &Path) -> bool {
     let Ok(mut read_dir) = std::fs::read_dir(path) else {
         return false;
@@ -630,6 +658,7 @@ pub fn walk(cli: &Cli, ctx: WalkContext, sender: Sender<MatchRecord>) -> Result<
             match_score,
             raw_type,
             &root_path,
+            StatSource::Path(&root_path),
             0,
             meta.permissions().mode(),
         ) && root_sink.acquire()
@@ -742,6 +771,7 @@ pub fn walk(cli: &Cli, ctx: WalkContext, sender: Sender<MatchRecord>) -> Result<
             .name(format!("ffind-worker-{worker_index}"))
             .spawn(move || {
                 let mut reader = DirectoryReader::new();
+                let mut dir_buffer = DirBuffer::new();
                 let mut evaluator = EntryEvaluator::new(filters);
                 let sink = MatchSink {
                     counter: &match_counter,
@@ -770,7 +800,7 @@ pub fn walk(cli: &Cli, ctx: WalkContext, sender: Sender<MatchRecord>) -> Result<
                         let DirTask {
                             path: task_path,
                             depth: task_depth,
-                            gitignores: task_gitignores,
+                            gitignores: mut task_gitignores,
                             ancestors: task_ancestors,
                             root_dev,
                             root_is_fs_root,
@@ -778,182 +808,235 @@ pub fn walk(cli: &Cli, ctx: WalkContext, sender: Sender<MatchRecord>) -> Result<
                         let next_depth = task_depth + 1;
                         let skip_virtual_fs = task_depth == 0 && root_is_fs_root;
 
-                        let read_result = reader.read_entries(&task_path, |entry| {
-                            if stop_flag.load(Ordering::Relaxed) {
-                                return Ok(());
-                            }
-
-                            // Entries deeper than --max-depth are never matched
-                            // (find -maxdepth semantics: the start point is depth 0).
-                            if let Some(max) = max_depth
-                                && next_depth > max
+                        let read_result = reader.read_entries_into(&task_path, &mut dir_buffer);
+                        if read_result.is_ok() {
+                            if !no_ignore
+                                && task_depth > 0
+                                && dir_has_gitignore(&task_path, &dir_buffer)
                             {
-                                return Ok(());
+                                let mut builder = GitignoreBuilder::new(&task_path);
+                                let _ = builder.add(task_path.join(".gitignore"));
+                                if let Ok(gi) = builder.build() {
+                                    let mut new_stack = (*task_gitignores).clone();
+                                    new_stack.push(gi);
+                                    task_gitignores = Arc::new(new_stack);
+                                }
                             }
+                            let dir_fd = reader.dir_fd();
+                            for entry in dir_buffer.entries() {
+                                if stop_flag.load(Ordering::Relaxed) {
+                                    break;
+                                }
 
-                            if !hidden && entry.name.first() == Some(&b'.') {
-                                return Ok(());
-                            }
+                                // Entries deeper than --max-depth are never matched
+                                // (find -maxdepth semantics: the start point is depth 0).
+                                if let Some(max) = max_depth
+                                    && next_depth > max
+                                {
+                                    continue;
+                                }
 
-                            let is_symlink = entry.raw_type == RawType::Symlink;
-                            let is_native_dir = entry.raw_type == RawType::Directory;
+                                if !hidden && entry.name.first() == Some(&b'.') {
+                                    continue;
+                                }
 
-                            let (effective_raw_type, is_directory) = if follow && is_symlink {
-                                let symlink_path = task_path.join(OsStr::from_bytes(entry.name));
-                                if let Ok(target_meta) = std::fs::metadata(&symlink_path) {
-                                    if target_meta.is_dir() {
-                                        (RawType::Directory, true)
-                                    } else if target_meta.is_file() {
-                                        (RawType::File, false)
-                                    } else {
-                                        (RawType::Other, false)
-                                    }
+                                let is_symlink = entry.raw_type == RawType::Symlink;
+                                let is_native_dir = entry.raw_type == RawType::Directory;
+                                let mut child_path: Option<PathBuf> = None;
+
+                                let (effective_raw_type, is_directory) = if follow && is_symlink {
+                                    let symlink_path =
+                                        task_path.join(OsStr::from_bytes(entry.name));
+                                    let resolved =
+                                        if let Ok(target_meta) = std::fs::metadata(&symlink_path) {
+                                            if target_meta.is_dir() {
+                                                (RawType::Directory, true)
+                                            } else if target_meta.is_file() {
+                                                (RawType::File, false)
+                                            } else {
+                                                (RawType::Other, false)
+                                            }
+                                        } else {
+                                            (RawType::Symlink, false)
+                                        };
+                                    child_path = Some(symlink_path);
+                                    resolved
                                 } else {
-                                    (RawType::Symlink, false)
-                                }
-                            } else {
-                                (entry.raw_type, is_native_dir)
-                            };
-
-                            if !no_ignore
-                                && skip_virtual_fs
-                                && is_directory
-                                && is_virtual_fs(entry.name)
-                            {
-                                return Ok(());
-                            }
-
-                            if !no_ignore
-                                && !no_smart_ignore
-                                && is_directory
-                                && is_smart_ignored(entry.name)
-                            {
-                                return Ok(());
-                            }
-
-                            if !exclude.is_empty()
-                                && exclude.iter().any(|pattern| {
-                                    memchr::memmem::find(entry.name, pattern).is_some()
-                                })
-                            {
-                                return Ok(());
-                            }
-
-                            let child_path = task_path.join(OsStr::from_bytes(entry.name));
-                            let match_score = matcher.matches_with_path(
-                                entry.name,
-                                child_path.as_os_str().as_bytes(),
-                                effective_raw_type,
-                            );
-                            let entry_matched = match_score.is_some();
-
-                            if !entry_matched && !is_directory {
-                                return Ok(());
-                            }
-
-                            if !task_gitignores.is_empty() {
-                                for gi in task_gitignores.iter().rev() {
-                                    match gi.matched_path_or_any_parents(&child_path, is_directory)
-                                    {
-                                        ignore::Match::Whitelist(_) => break,
-                                        ignore::Match::Ignore(_) => return Ok(()),
-                                        ignore::Match::None => continue,
-                                    }
-                                }
-                            }
-
-                            if entry_matched
-                                && let Some(mut stats) = evaluator.evaluate(
-                                    match_score,
-                                    effective_raw_type,
-                                    &child_path,
-                                    next_depth,
-                                    0,
-                                )
-                                && sink.acquire()
-                            {
-                                evaluator.fill_heavy(&mut stats, effective_raw_type, &child_path);
-                                sink.emit(&child_path, effective_raw_type, stats);
-                            }
-
-                            if is_directory {
-                                let can_recurse = match max_depth {
-                                    Some(max) => next_depth < max,
-                                    None => true,
+                                    (entry.raw_type, is_native_dir)
                                 };
 
-                                if can_recurse {
-                                    let mut should_descend = true;
+                                if !no_ignore
+                                    && skip_virtual_fs
+                                    && is_directory
+                                    && is_virtual_fs(entry.name)
+                                {
+                                    continue;
+                                }
 
-                                    let child_ancestors = if let Some(ancestors) = &task_ancestors {
-                                        if let Ok(dir_meta) = std::fs::metadata(&child_path) {
-                                            let dev = dir_meta.dev();
-                                            let ino = dir_meta.ino();
-                                            let canonical =
-                                                ancestor_canonical(&child_path, &dir_meta);
-                                            if ancestors.contains(dev, ino, canonical.as_deref()) {
-                                                should_descend = false;
-                                                None
-                                            } else {
-                                                Some(Arc::new(AncestorNode {
-                                                    dev,
-                                                    ino,
-                                                    canonical,
-                                                    parent: Some(Arc::clone(ancestors)),
-                                                }))
+                                if !no_ignore
+                                    && !no_smart_ignore
+                                    && is_directory
+                                    && is_smart_ignored(entry.name)
+                                {
+                                    continue;
+                                }
+
+                                if !exclude.is_empty()
+                                    && exclude.iter().any(|pattern| {
+                                        memchr::memmem::find(entry.name, pattern).is_some()
+                                    })
+                                {
+                                    continue;
+                                }
+
+                                let match_score = if matcher.uses_full_path() {
+                                    if child_path.is_none() {
+                                        child_path =
+                                            Some(task_path.join(OsStr::from_bytes(entry.name)));
+                                    }
+                                    let path = child_path.as_deref().unwrap_or(task_path.as_path());
+                                    matcher.matches_with_path(
+                                        entry.name,
+                                        path.as_os_str().as_bytes(),
+                                        effective_raw_type,
+                                    )
+                                } else {
+                                    matcher.matches_with_path(
+                                        entry.name,
+                                        entry.name,
+                                        effective_raw_type,
+                                    )
+                                };
+                                let entry_matched = match_score.is_some();
+
+                                if !entry_matched && !is_directory {
+                                    continue;
+                                }
+
+                                if child_path.is_none() {
+                                    child_path =
+                                        Some(task_path.join(OsStr::from_bytes(entry.name)));
+                                }
+                                let child_path =
+                                    child_path.as_deref().unwrap_or(task_path.as_path());
+
+                                let ignored = if !task_gitignores.is_empty() {
+                                    let mut ignored = false;
+                                    for gi in task_gitignores.iter().rev() {
+                                        match gi
+                                            .matched_path_or_any_parents(child_path, is_directory)
+                                        {
+                                            ignore::Match::Whitelist(_) => break,
+                                            ignore::Match::Ignore(_) => {
+                                                ignored = true;
+                                                break;
                                             }
-                                        } else {
-                                            should_descend = false;
-                                            None
-                                        }
-                                    } else {
-                                        None
-                                    };
-
-                                    if should_descend && let Some(expected_dev) = root_dev {
-                                        let child_meta_res = if follow {
-                                            std::fs::metadata(&child_path)
-                                        } else {
-                                            std::fs::symlink_metadata(&child_path)
-                                        };
-                                        let same_filesystem = child_meta_res
-                                            .map(|child_meta| child_meta.dev() == expected_dev)
-                                            .unwrap_or(false);
-                                        if !same_filesystem {
-                                            should_descend = false;
+                                            ignore::Match::None => continue,
                                         }
                                     }
+                                    ignored
+                                } else {
+                                    false
+                                };
+                                if ignored {
+                                    continue;
+                                }
 
-                                    if should_descend {
-                                        let mut child_gitignores = Arc::clone(&task_gitignores);
-                                        if !no_ignore {
-                                            let child_gi_file = child_path.join(".gitignore");
-                                            if child_gi_file.is_file() {
-                                                let mut builder =
-                                                    GitignoreBuilder::new(&child_path);
-                                                let _ = builder.add(child_gi_file);
-                                                if let Ok(gi) = builder.build() {
-                                                    let mut new_stack = (*child_gitignores).clone();
-                                                    new_stack.push(gi);
-                                                    child_gitignores = Arc::new(new_stack);
+                                if entry_matched
+                                    && let Some(mut stats) = evaluator.evaluate(
+                                        match_score,
+                                        effective_raw_type,
+                                        child_path,
+                                        match dir_fd {
+                                            Some(dir_fd) => StatSource::At {
+                                                dir_fd,
+                                                name: entry.name,
+                                            },
+                                            None => StatSource::Path(child_path),
+                                        },
+                                        next_depth,
+                                        0,
+                                    )
+                                    && sink.acquire()
+                                {
+                                    evaluator.fill_heavy(
+                                        &mut stats,
+                                        effective_raw_type,
+                                        child_path,
+                                    );
+                                    sink.emit(child_path, effective_raw_type, stats);
+                                }
+
+                                if is_directory {
+                                    let can_recurse = match max_depth {
+                                        Some(max) => next_depth < max,
+                                        None => true,
+                                    };
+
+                                    if can_recurse {
+                                        let mut should_descend = true;
+
+                                        let child_ancestors = if let Some(ancestors) =
+                                            &task_ancestors
+                                        {
+                                            if let Ok(dir_meta) = std::fs::metadata(child_path) {
+                                                let dev = dir_meta.dev();
+                                                let ino = dir_meta.ino();
+                                                let canonical =
+                                                    ancestor_canonical(child_path, &dir_meta);
+                                                if ancestors.contains(
+                                                    dev,
+                                                    ino,
+                                                    canonical.as_deref(),
+                                                ) {
+                                                    should_descend = false;
+                                                    None
+                                                } else {
+                                                    Some(Arc::new(AncestorNode {
+                                                        dev,
+                                                        ino,
+                                                        canonical,
+                                                        parent: Some(Arc::clone(ancestors)),
+                                                    }))
                                                 }
+                                            } else {
+                                                should_descend = false;
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        };
+
+                                        if should_descend && let Some(expected_dev) = root_dev {
+                                            let child_meta_res = if follow {
+                                                std::fs::metadata(child_path)
+                                            } else {
+                                                std::fs::symlink_metadata(child_path)
+                                            };
+                                            let same_filesystem = child_meta_res
+                                                .map(|child_meta| child_meta.dev() == expected_dev)
+                                                .unwrap_or(false);
+                                            if !same_filesystem {
+                                                should_descend = false;
                                             }
                                         }
 
-                                        worker.push(DirTask {
-                                            path: child_path,
-                                            depth: next_depth,
-                                            gitignores: child_gitignores,
-                                            ancestors: child_ancestors,
-                                            root_dev,
-                                            root_is_fs_root,
-                                        });
+                                        if should_descend {
+                                            let child_gitignores = Arc::clone(&task_gitignores);
+                                            worker.push(DirTask {
+                                                path: child_path.to_path_buf(),
+                                                depth: next_depth,
+                                                gitignores: child_gitignores,
+                                                ancestors: child_ancestors,
+                                                root_dev,
+                                                root_is_fs_root,
+                                            });
+                                        }
                                     }
                                 }
                             }
-
-                            Ok(())
-                        });
+                        }
+                        reader.release_dir();
                         if let Err(err) = read_result {
                             let mut failure = read_failures
                                 .lock()
@@ -1063,7 +1146,14 @@ mod tests {
         let missing = std::env::temp_dir().join("ffind_missing_empty_probe");
         assert!(
             evaluator
-                .evaluate(Some(0), RawType::File, &missing, 1, 0)
+                .evaluate(
+                    Some(0),
+                    RawType::File,
+                    &missing,
+                    StatSource::Path(&missing),
+                    1,
+                    0,
+                )
                 .is_none()
         );
     }

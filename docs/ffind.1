@@ -1,4 +1,4 @@
-.TH FFIND 1 "2026-12-20" "ffind" "User Commands"
+.TH FFIND 1 "2026-12-28" "ffind" "User Commands"
 .SH NAME
 ffind \- high-performance multi-threaded file finder for Linux
 .SH SYNOPSIS
@@ -6,11 +6,11 @@ ffind \- high-performance multi-threaded file finder for Linux
 [\fIOPTION\fR]... [\fIPATTERN\fR] [\fIPATH\fR]
 .SH DESCRIPTION
 .B ffind
-searches directory trees using work-stealing threads, direct
+searches directory trees using work-stealing threads, buffered direct
 .BR getdents64 (2)
 directory reads, and lazy
 .BR statx (2)
-metadata queries with an
+metadata queries relative to open directory descriptors with an
 .BR fstatat (2)
 fallback when
 .BR statx (2)
@@ -57,7 +57,10 @@ Match using a regular expression.
 .TP
 .BR \-z ", " \-\-fuzzy
 Fuzzy subsequence matching ranked by score. Implies
-.BR "\-\-sort score" .
+.BR "\-\-sort score"
+unless
+.BR \-\-stream
+is given.
 .TP
 .BR \-p ", " \-\-full-path
 Match the pattern against the printed path instead of the base name.
@@ -160,9 +163,24 @@ Count lines in matched files and enable
 .BI \-\-sort " CRITERIA"
 Sort by \fBsize\fR, \fBmtime\fR, \fBname\fR, \fBlines\fR, or \fBscore\fR.
 .TP
+.B \-\-stream
+Emit matches as they are discovered instead of collecting them for sorting or
+batch execution. Overrides the implicit score sort of
+.BR \-z ,
+so fuzzy searches stream output immediately. Cannot be combined with
+.BR \-\-sort ,
+.BR \-\-tree ,
+or
+.BR \-\-exec\-batch .
+.TP
 .BR \-R ", " \-\-reverse
 Reverse sorting order. Requires
-.BR \-\-sort .
+.BR \-\-sort
+(implied by
+.B \-z
+unless
+.B \-\-stream
+is given).
 .TP
 .BI \-\-limit " NUM"
 Stop after \fINUM\fR matches.

@@ -12,12 +12,12 @@ Designed as a fast, modern alternative to `find` with work-stealing concurrency,
 ## Features
 
 - **Work-Stealing Concurrency:** Parallel directory traversal powered by `crossbeam-deque` and thread pools scaled to CPU cores (configurable with `-j, --threads`).
-- **Direct Syscalls:** Uses Linux `getdents64` directly instead of libc `readdir` wrappers; lazy `statx` calls only when metadata filters or long listings are requested, with automatic `fstatat` fallback on kernels or filesystems where `statx` is unavailable.
+- **Direct Syscalls:** Uses Linux `getdents64` directly instead of libc `readdir` wrappers and buffers each directory listing in a reusable per-worker buffer. `.gitignore` presence is detected from the listing instead of probing every directory with an extra `stat`; metadata queries run lazy `statx` relative to the open directory descriptor only when filters, JSON, or long listings need them, with automatic `fstatat` fallback on kernels or filesystems where `statx` is unavailable.
 - **Hierarchical .gitignore & Smart Defaults:** Automatically respects root and nested `.gitignore` files plus extra `--ignore-file` rule sets, while ignoring VCS folders (`.git`, `.hg`, `.svn`), dependency and cache trees (`node_modules`, `target`, `.cargo`, `.gradle`, `.cache`, `__pycache__`), filesystem metadata directories (`lost+found`, `$RECYCLE.BIN`, `System Volume Information`, `$Extend`), and virtual filesystems (`/proc`, `/sys`, `/dev`, `/run`) unless `--no-ignore` is passed. `--no-smart-ignore` disables only the built-in name list and keeps `.gitignore` handling.
 - **Cycle-Safe Symlink Following:** Follow symbolic links (`-L, --follow`) with lock-free ancestor cycle detection, preventing infinite directory recursion.
 - **Absolute Paths & JSON Streaming:** Output absolute paths (`-a, --absolute-path`) and streaming JSON objects (`--json`) for automated pipelines and AI agent workflows.
 - **Root Lists:** Read search roots from a file or stdin with `--files-from` (newline-separated by default; NUL-separated input is also accepted and preserves newlines in names).
-- **Zero-Allocation Fuzzy Engine:** $O(N)$ greedy subsequence matching with word boundary bonuses and consecutive match weighting (`-z`, `--fuzzy`), sorted by relevance score by default. For ASCII names the hot path stays on stack buffers; names with non-ASCII bytes allocate one lowercase copy for Unicode-correct folding.
+- **Zero-Allocation Fuzzy Engine:** $O(N)$ greedy subsequence matching with word boundary bonuses and consecutive match weighting (`-z`, `--fuzzy`), sorted by relevance score by default. Pass `--stream` to emit fuzzy matches as they are discovered without collecting for the final score sort. For ASCII names the hot path stays on stack buffers; names with non-ASCII bytes allocate one lowercase copy for Unicode-correct folding.
 - **Fast Extension Filtering:** Match single or multiple file extensions (`-e, --extension rs,toml`) case-insensitively, without allocating for names that are already lowercase.
 - **Flexible Pattern Matching:** Substring, exact match (`-x`), globs (`-g`), regular expressions (`-r`), full-path matching (`-p, --full-path`), and file content inspection (`-C`).
 - **Metadata Filters:** Filter by file size (`--size`), modification age (`--changed`), owner (`--owner`), empty files/directories (`--empty`), entry types (`-t`, repeatable or comma-separated), and depth bounds (`--min-depth`, `--max-depth`).
@@ -60,7 +60,7 @@ hyperfine --warmup 3 'ffind -e h /usr/include' 'fd -e h "" /usr/include' 'find /
 Static and dynamically linked builds for x86_64 Linux are attached to every [GitHub Release](https://github.com/f-toolbox/ffind/releases/latest):
 
 ```bash
-curl -LO https://github.com/f-toolbox/ffind/releases/latest/download/ffind-v0.6.1-x86_64-linux-musl.tar.gz
+curl -LO https://github.com/f-toolbox/ffind/releases/latest/download/ffind-v0.7.0-x86_64-linux-musl.tar.gz
 tar -xzf ffind-v0.6.1-x86_64-linux-musl.tar.gz
 install -m 755 ffind-*-x86_64-linux-musl/ffind ~/.local/bin/
 ```
@@ -90,7 +90,7 @@ paru -S ffind-rs-bin    # prebuilt binary from GitHub Releases
 
 ### Filesystem compatibility
 
-Works on native Linux filesystems (ext4, btrfs, XFS, tmpfs) and non-native or FUSE mounts such as NTFS (`ntfs3`, `ntfs-3g`), exFAT, and VFAT. Entries reporting `DT_UNKNOWN` are typed through `fstatat`, `statx` failures fall back to `fstatat`, `O_NOATIME` rejections retry without it, and symlink-cycle detection falls back to canonical paths when a filesystem reports inode `0`. `scripts/fs-matrix.sh` exercises these filesystems in CI alongside nested mount and root checks.
+Works on native Linux filesystems (ext4, btrfs, XFS, tmpfs) and non-native or FUSE mounts such as NTFS (`ntfs3`, `ntfs-3g`), exFAT, and VFAT. Buffered directory reads, listing-derived `.gitignore` detection, and `dirfd`-relative metadata queries keep FUSE round trips low on NTFS; entries reporting `DT_UNKNOWN` are typed through `fstatat`, `statx` failures fall back to `fstatat`, `O_NOATIME` rejections retry without it (remembered per worker), and symlink-cycle detection falls back to canonical paths when a filesystem reports inode `0`. `scripts/fs-matrix.sh` exercises these filesystems in CI alongside nested mount and root checks.
 
 ### Build from source
 
@@ -167,7 +167,7 @@ are resolved against the current working directory.
 |------|-------------|---------|
 | *(none)* | Substring match (case-insensitive by default) | `ffind foo` |
 | `-s, --case-sensitive` | Case-sensitive matching | `ffind -s Foo` |
-| `-z, --fuzzy` | Zero-allocation fuzzy match (ranked by score) | `ffind -z slvrpk` |
+| `-z, --fuzzy` | Zero-allocation fuzzy match (ranked by score; add `--stream` to skip collection and emit matches as found) | `ffind -z slvrpk` |
 | `-e, --extension <EXT>` | Filter by extension (comma-separated or multiple flags) | `ffind -e rs,toml` |
 | `-x, --exact` | Exact name match | `ffind -x Cargo.toml` |
 | `-g, --glob` | Shell glob pattern | `ffind -g "*.rs"` |
@@ -211,8 +211,9 @@ The `-x/--exact`, `-g/--glob`, `-r/--regex`, and `-z/--fuzzy` modes are mutually
 | `--summary` | Print summary statistics to `stderr` (count, total size, largest, average) |
 | `--lines` | Count newlines of matched files (streamed in fixed 64 KiB chunks; binary files detected by NUL in the first chunk report 0); enables `--sort lines` and adds total lines to `--summary` |
 | `--sort <size\|mtime\|name\|lines\|score>` | Sort collected results (score sorts by fuzzy relevance) |
-| `-R, --reverse` | Reverse sorting order (requires `--sort`; implied by `-z`) |
-| `--limit <NUM>` | Limit number of results. Stops traversal early in streaming mode, so the selected matches are not deterministic unless `--sort` is used; with `--sort`, `--exec-batch` or `--tree` the tree is walked fully and results are cut after sorting/collection. `-z/--fuzzy` implies score sorting, so it also collects |
+| `--stream` | Emit matches as they are discovered instead of collecting them for sorting; overrides the implicit score sort of `-z/--fuzzy`. Conflicts with `--sort`, `--tree`, and `--exec-batch` |
+| `-R, --reverse` | Reverse sorting order (requires `--sort`; implied by `-z` unless `--stream` is set) |
+| `--limit <NUM>` | Limit number of results. Stops traversal early in streaming mode, so the selected matches are not deterministic unless `--sort` is used; with `--sort`, `--exec-batch` or `--tree` the tree is walked fully and results are cut after sorting/collection. `-z/--fuzzy` implies score sorting, so it collects unless `--stream` is set |
 | `-j, --threads <NUM>` | Set number of worker threads (default: available CPU cores; valid range 1-1024) |
 | `-0, --print0` | Delimit results with a null byte (for `xargs -0`) |
 | `--color <auto\|always\|never>` | Control colored output (`auto` colors only on a TTY and when `NO_COLOR` is unset) |
@@ -233,6 +234,12 @@ ffind -z crgtoml
 Fuzzy searches automatically rank results by best matching score. You can also explicitly reverse the order:
 ```bash
 ffind -z toml --reverse
+```
+
+For live output or very large trees, `--stream` keeps fuzzy matching streaming
+instead of collecting everything for the score sort:
+```bash
+ffind -z --stream --json main /mnt/drive
 ```
 
 ### Absolute Paths & JSON Streaming
@@ -364,14 +371,15 @@ Modes that need a final ordering or a single batch (`--sort`, `--tree`,
 `--exec-batch`, and `-z/--fuzzy`, which implies score sorting) collect every
 match in memory before emitting results. `--limit` still applies, but only
 after that collection; add a narrower `--max-depth` or pattern on very large
-trees.
+trees. `--stream` cancels the implicit fuzzy score sort so matches are emitted
+as soon as they are found, and `--limit` stops traversal early.
 
 ## Architecture
 
-1. **Kernel-Level Directory Traversal:** `ffind` bypasses the standard library's `fs::read_dir` to read raw directory entries using `libc::syscall(SYS_getdents64, ...)`. This avoids multiple allocations per directory entry.
-2. **Lazy Statx:** File attributes (size, mode, mtime, uid) are queried through `statx(2)` with minimal mask flags, and only when `--long`, `--tree`, `--size`, `--changed`, `--owner`, `--empty`, `--json`, `--summary`, or a size/mtime sort requires them.
+1. **Kernel-Level Directory Traversal:** `ffind` bypasses the standard library's `fs::read_dir` to read raw directory entries using `libc::syscall(SYS_getdents64, ...)` into a reusable per-worker buffer, with `dirfd`-relative `fstatat` for filesystems that report `DT_UNKNOWN`. Directory listings are inspected for `.gitignore` entries directly, avoiding an extra `stat` per directory on FUSE/NTFS mounts.
+2. **Lazy Statx:** File attributes (size, mode, mtime, uid) are queried through `statx(2)` with minimal mask flags relative to the open directory descriptor, and only when `--long`, `--tree`, `--size`, `--changed`, `--owner`, `--empty`, `--json`, `--summary`, or a size/mtime sort requires them.
 3. **Lock-Free Work Stealing:** Traversal workers maintain individual deques (`crossbeam-deque`). Threads steal tasks when idle, ensuring uniform core saturation across unbalanced directory structures.
-4. **Hierarchical Ignore Stack:** When traversing subdirectories, nested `.gitignore` rules are evaluated in thread-safe, stack-propagated structures without locks.
+4. **Hierarchical Ignore Stack:** When traversing subdirectories, nested `.gitignore` rules are discovered from each directory listing and evaluated in thread-safe, stack-propagated structures without locks.
 5. **Allocation-Aware Hot Path:** Subsequence fuzzy search runs on stack buffers for ASCII names; case-insensitive substring matching copies a name only when it is not already lowercase (or contains non-ASCII bytes that need Unicode folding). `memchr` supplies the SIMD search.
 6. **Ancestor Cycle Detection:** Symbolic link following tracks active branch directory inodes, enabling full traversal while preventing infinite loops without global lock contention.
 

@@ -1642,3 +1642,41 @@ fn test_smart_ignores_filesystem_metadata_dirs() {
     assert!(stdout_all.contains("orphan.txt"));
     assert!(stdout_all.contains("metadata.txt"));
 }
+
+#[test]
+fn test_stream_fuzzy_keeps_scores_and_limit() {
+    let dir = TempTestDir::new("stream_fuzzy");
+    for i in 0..20 {
+        dir.create_file(&format!("file_{i:02}.txt"), b"x");
+    }
+
+    let (stdout, _, success) = run_ffind(&["--json", "--fuzzy", "--stream", "txt"], &dir.path);
+    assert!(success);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 20, "{stdout}");
+    for line in &lines {
+        let record: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert!(record["score"].as_i64().unwrap_or(0) > 0, "{line}");
+    }
+
+    let (limited, _, success) =
+        run_ffind(&["--stream", "--fuzzy", "--limit", "3", "txt"], &dir.path);
+    assert!(success);
+    assert_eq!(limited.lines().count(), 3, "{limited}");
+}
+
+#[test]
+fn test_stream_conflicts_with_collection_modes() {
+    let dir = TempTestDir::new("stream_conflicts");
+    dir.create_file("sample.txt", b"x");
+
+    for args in [
+        &["--stream", "--sort", "name", "txt"][..],
+        &["--stream", "--tree", "txt"][..],
+        &["--stream", "--exec-batch", "echo", "txt"][..],
+        &["--stream", "--reverse", "-z", "txt"][..],
+    ] {
+        let (_, _, success) = run_ffind(args, &dir.path);
+        assert!(!success, "args must be rejected: {args:?}");
+    }
+}

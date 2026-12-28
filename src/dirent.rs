@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use std::ffi::CString;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
@@ -12,44 +13,95 @@ const _: () = assert!(
     "linux_dirent64 layout changed: d_name is no longer at offset 19"
 );
 
+#[derive(Clone, Copy)]
 pub struct DirEntryView<'a> {
     pub name: &'a [u8],
     pub raw_type: RawType,
 }
 
+struct BufferedEntry {
+    start: usize,
+    len: usize,
+    raw_type: RawType,
+}
+
+pub struct DirBuffer {
+    names: Vec<u8>,
+    entries: Vec<BufferedEntry>,
+}
+
+impl DirBuffer {
+    pub fn new() -> Self {
+        Self {
+            names: Vec::new(),
+            entries: Vec::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.names.clear();
+        self.entries.clear();
+    }
+
+    pub fn entries(&self) -> impl Iterator<Item = DirEntryView<'_>> + '_ {
+        self.entries.iter().map(|entry| DirEntryView {
+            name: &self.names[entry.start..entry.start + entry.len],
+            raw_type: entry.raw_type,
+        })
+    }
+}
+
 pub struct DirectoryReader {
     buffer: Vec<u8>,
+    noatime: bool,
+    current_fd: Option<OwnedFd>,
 }
 
 impl DirectoryReader {
     pub fn new() -> Self {
         Self {
             buffer: vec![0u8; DIRENT_BUF_SIZE],
+            noatime: true,
+            current_fd: None,
         }
     }
 
-    pub fn read_entries<F>(&mut self, path: &Path, mut callback: F) -> Result<()>
-    where
-        F: FnMut(DirEntryView) -> Result<()>,
-    {
+    pub fn dir_fd(&self) -> Option<RawFd> {
+        self.current_fd.as_ref().map(AsRawFd::as_raw_fd)
+    }
+
+    pub fn release_dir(&mut self) {
+        self.current_fd = None;
+    }
+
+    pub fn read_entries_into(&mut self, path: &Path, out: &mut DirBuffer) -> Result<()> {
+        out.clear();
+        self.current_fd = None;
+
         let path_bytes = path.as_os_str().as_bytes();
         let c_path = CString::new(path_bytes).context("path contains null byte")?;
 
-        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOATIME;
+        let base_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+        let mut flags = base_flags;
+        if self.noatime {
+            flags |= libc::O_NOATIME;
+        }
         // # Safety: c_path is a valid null-terminated C string.
         let mut fd = unsafe { libc::open(c_path.as_ptr(), flags) };
         if fd < 0 {
             let last_error = std::io::Error::last_os_error();
-            if matches!(
-                last_error.raw_os_error(),
-                Some(libc::EPERM)
-                    | Some(libc::EINVAL)
-                    | Some(libc::EOPNOTSUPP)
-                    | Some(libc::ENOSYS)
-            ) {
-                let fallback_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+            if self.noatime
+                && matches!(
+                    last_error.raw_os_error(),
+                    Some(libc::EPERM)
+                        | Some(libc::EINVAL)
+                        | Some(libc::EOPNOTSUPP)
+                        | Some(libc::ENOSYS)
+                )
+            {
+                self.noatime = false;
                 // # Safety: c_path is a valid null-terminated C string.
-                fd = unsafe { libc::open(c_path.as_ptr(), fallback_flags) };
+                fd = unsafe { libc::open(c_path.as_ptr(), base_flags) };
             }
         }
 
@@ -64,16 +116,10 @@ impl DirectoryReader {
             return Err(error).context("failed to open directory");
         }
 
-        struct FdGuard(libc::c_int);
-        impl Drop for FdGuard {
-            fn drop(&mut self) {
-                // # Safety: self.0 is a valid open file descriptor.
-                unsafe {
-                    libc::close(self.0);
-                }
-            }
-        }
-        let _guard = FdGuard(fd);
+        // # Safety: fd is a freshly opened descriptor that is not owned elsewhere.
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        fd = owned.as_raw_fd();
+        self.current_fd = Some(owned);
 
         loop {
             // # Safety: fd is valid and buffer pointer is valid for DIRENT_BUF_SIZE bytes.
@@ -91,6 +137,7 @@ impl DirectoryReader {
                 if error.kind() == std::io::ErrorKind::Interrupted {
                     continue;
                 }
+                self.current_fd = None;
                 return Err(error).context("getdents64 syscall failed");
             }
 
@@ -137,7 +184,13 @@ impl DirectoryReader {
                     _ => RawType::Other,
                 };
 
-                callback(DirEntryView { name, raw_type })?;
+                let start = out.names.len();
+                out.names.extend_from_slice(name);
+                out.entries.push(BufferedEntry {
+                    start,
+                    len: name.len(),
+                    raw_type,
+                });
             }
         }
 
@@ -146,21 +199,28 @@ impl DirectoryReader {
 }
 
 fn resolve_unknown_type(dir_fd: libc::c_int, name: &[u8]) -> RawType {
-    let Ok(c_name) = CString::new(name) else {
+    if name.contains(&0) {
         return RawType::Other;
+    }
+    let mut stack_name = [0u8; 256];
+    let heap_name;
+    let name_ptr: *const libc::c_char = if name.len() < stack_name.len() {
+        stack_name[..name.len()].copy_from_slice(name);
+        stack_name[name.len()] = 0;
+        stack_name.as_ptr().cast()
+    } else {
+        let Ok(c_name) = CString::new(name) else {
+            return RawType::Other;
+        };
+        heap_name = c_name;
+        heap_name.as_ptr()
     };
 
     let mut stat_buf: libc::stat = unsafe { std::mem::zeroed() };
     loop {
-        // # Safety: dir_fd is a valid directory descriptor and c_name is null-terminated.
-        let res = unsafe {
-            libc::fstatat(
-                dir_fd,
-                c_name.as_ptr(),
-                &mut stat_buf,
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        };
+        // # Safety: dir_fd is a valid directory descriptor and name_ptr is null-terminated.
+        let res =
+            unsafe { libc::fstatat(dir_fd, name_ptr, &mut stat_buf, libc::AT_SYMLINK_NOFOLLOW) };
         if res == 0 {
             break;
         }
@@ -186,20 +246,24 @@ mod tests {
     #[test]
     fn test_read_current_directory() {
         let mut reader = DirectoryReader::new();
+        let mut entries = DirBuffer::new();
         let mut found_cargo_toml = false;
         let mut found_src = false;
 
         reader
-            .read_entries(Path::new("."), |entry| {
-                if entry.name == b"Cargo.toml" && entry.raw_type == RawType::File {
-                    found_cargo_toml = true;
-                }
-                if entry.name == b"src" && entry.raw_type == RawType::Directory {
-                    found_src = true;
-                }
-                Ok(())
-            })
+            .read_entries_into(Path::new("."), &mut entries)
             .unwrap();
+        assert!(reader.dir_fd().is_some());
+        for entry in entries.entries() {
+            if entry.name == b"Cargo.toml" && entry.raw_type == RawType::File {
+                found_cargo_toml = true;
+            }
+            if entry.name == b"src" && entry.raw_type == RawType::Directory {
+                found_src = true;
+            }
+        }
+        reader.release_dir();
+        assert!(reader.dir_fd().is_none());
 
         assert!(found_cargo_toml);
         assert!(found_src);
@@ -224,5 +288,19 @@ mod tests {
         unsafe {
             libc::close(fd);
         }
+    }
+
+    #[test]
+    fn test_missing_directory_reads_empty() {
+        let mut reader = DirectoryReader::new();
+        let mut entries = DirBuffer::new();
+        reader
+            .read_entries_into(
+                Path::new("/nonexistent-ffind-directory-probe"),
+                &mut entries,
+            )
+            .unwrap();
+        assert_eq!(entries.entries().count(), 0);
+        assert!(reader.dir_fd().is_none());
     }
 }

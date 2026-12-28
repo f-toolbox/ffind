@@ -82,6 +82,9 @@ fn main() -> Result<()> {
     }
 
     if cli.reverse && cli.sort.is_none() {
+        if cli.stream {
+            bail!("--reverse requires --sort");
+        }
         bail!("--reverse requires --sort (or -z, which implies score sorting)");
     }
 

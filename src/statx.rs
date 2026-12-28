@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::io;
+use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
@@ -24,9 +25,7 @@ fn meta_from_stat(stat: &libc::stat) -> FileMeta {
     }
 }
 
-fn query_fstatat(path: &Path, follow_symlinks: bool) -> Result<FileMeta> {
-    let path_bytes = path.as_os_str().as_bytes();
-    let c_path = CString::new(path_bytes).context("path contains null byte")?;
+fn query_fstatat_cstr(dir_fd: RawFd, c_name: &CStr, follow_symlinks: bool) -> Result<FileMeta> {
     let flags = if follow_symlinks {
         0
     } else {
@@ -35,8 +34,8 @@ fn query_fstatat(path: &Path, follow_symlinks: bool) -> Result<FileMeta> {
     let mut stat_buf: libc::stat = unsafe { std::mem::zeroed() };
 
     loop {
-        // # Safety: c_path is a valid null-terminated C string and stat_buf is valid.
-        let res = unsafe { libc::fstatat(libc::AT_FDCWD, c_path.as_ptr(), &mut stat_buf, flags) };
+        // # Safety: dir_fd is valid and c_name is a valid null-terminated C string.
+        let res = unsafe { libc::fstatat(dir_fd, c_name.as_ptr(), &mut stat_buf, flags) };
         if res == 0 {
             return Ok(meta_from_stat(&stat_buf));
         }
@@ -48,10 +47,20 @@ fn query_fstatat(path: &Path, follow_symlinks: bool) -> Result<FileMeta> {
     }
 }
 
-pub fn query_statx(path: &Path, follow_symlinks: bool) -> Result<FileMeta> {
+#[cfg(test)]
+fn query_fstatat(path: &Path, follow_symlinks: bool) -> Result<FileMeta> {
     let path_bytes = path.as_os_str().as_bytes();
     let c_path = CString::new(path_bytes).context("path contains null byte")?;
+    query_fstatat_cstr(libc::AT_FDCWD, &c_path, follow_symlinks)
+}
 
+#[cfg(test)]
+pub fn query_fstatat_at(dir_fd: RawFd, name: &[u8], follow_symlinks: bool) -> Result<FileMeta> {
+    let c_name = CString::new(name).context("path contains null byte")?;
+    query_fstatat_cstr(dir_fd, &c_name, follow_symlinks)
+}
+
+fn query_statx_cstr(dir_fd: RawFd, c_name: &CStr, follow_symlinks: bool) -> Result<FileMeta> {
     let mask = libc::STATX_MODE | libc::STATX_SIZE | libc::STATX_MTIME | libc::STATX_UID;
     let flags = if follow_symlinks {
         0
@@ -61,12 +70,12 @@ pub fn query_statx(path: &Path, follow_symlinks: bool) -> Result<FileMeta> {
 
     loop {
         let mut statx_buf: libc::statx = unsafe { std::mem::zeroed() };
-        // # Safety: c_path is a valid null-terminated C string and statx_buf is valid.
+        // # Safety: c_name is a valid null-terminated C string and statx_buf is valid.
         let res = unsafe {
             libc::syscall(
                 libc::SYS_statx,
-                libc::AT_FDCWD,
-                c_path.as_ptr(),
+                dir_fd,
+                c_name.as_ptr(),
                 flags,
                 mask,
                 &mut statx_buf as *mut libc::statx,
@@ -89,7 +98,7 @@ pub fn query_statx(path: &Path, follow_symlinks: bool) -> Result<FileMeta> {
         if statx_error.kind() == io::ErrorKind::Interrupted {
             continue;
         }
-        return query_fstatat(path, follow_symlinks).map_err(|fallback_error| {
+        return query_fstatat_cstr(dir_fd, c_name, follow_symlinks).map_err(|fallback_error| {
             anyhow::anyhow!(
                 "statx failed ({statx_error}); fstatat fallback failed: {fallback_error}"
             )
@@ -97,9 +106,21 @@ pub fn query_statx(path: &Path, follow_symlinks: bool) -> Result<FileMeta> {
     }
 }
 
+pub fn query_statx(path: &Path, follow_symlinks: bool) -> Result<FileMeta> {
+    let path_bytes = path.as_os_str().as_bytes();
+    let c_path = CString::new(path_bytes).context("path contains null byte")?;
+    query_statx_cstr(libc::AT_FDCWD, &c_path, follow_symlinks)
+}
+
+pub fn query_statx_at(dir_fd: RawFd, name: &[u8], follow_symlinks: bool) -> Result<FileMeta> {
+    let c_name = CString::new(name).context("path contains null byte")?;
+    query_statx_cstr(dir_fd, &c_name, follow_symlinks)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::fd::AsRawFd;
 
     #[test]
     fn test_query_statx_current_file() {
@@ -118,6 +139,20 @@ mod tests {
         assert_eq!(direct.mode, statx.mode);
         assert_eq!(direct.is_executable, statx.is_executable);
         assert_eq!(direct.uid, statx.uid);
+    }
+
+    #[test]
+    fn test_query_statx_at_matches_path_variant() {
+        let dir = std::fs::File::open(".").unwrap();
+        let direct = query_statx(Path::new("Cargo.toml"), false).unwrap();
+        let relative = query_statx_at(dir.as_raw_fd(), b"Cargo.toml", false).unwrap();
+        let fallback = query_fstatat_at(dir.as_raw_fd(), b"Cargo.toml", false).unwrap();
+        assert_eq!(direct.size, relative.size);
+        assert_eq!(direct.mtime_sec, relative.mtime_sec);
+        assert_eq!(direct.mode, relative.mode);
+        assert_eq!(direct.uid, relative.uid);
+        assert_eq!(direct.size, fallback.size);
+        assert_eq!(direct.mode, fallback.mode);
     }
 
     #[test]

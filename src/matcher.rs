@@ -223,6 +223,10 @@ impl Matcher {
         })
     }
 
+    pub fn uses_full_path(&self) -> bool {
+        self.full_path
+    }
+
     #[cfg(test)]
     pub fn matches(&self, name_bytes: &[u8], raw_type: RawType) -> Option<i32> {
         self.matches_with_path(name_bytes, name_bytes, raw_type)
@@ -481,6 +485,7 @@ mod tests {
             summary: false,
             sort: None,
             reverse: false,
+            stream: false,
             limit: None,
             case_sensitive: false,
             exact: false,
