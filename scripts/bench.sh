@@ -21,7 +21,7 @@ echo "find:  $("$FIND" --version | head -n 1)"
 if [ -d /usr/share ]; then
   echo
   echo "== substring search in /usr/share =="
-  hyperfine --warmup 3 --shell bash \
+  hyperfine --warmup 3 --ignore-failure --shell bash \
     "$FFIND python /usr/share" \
     "$FD python /usr/share" \
     "$FIND /usr/share -iname '*python*'"
@@ -30,7 +30,7 @@ fi
 if [ -d /usr/include ]; then
   echo
   echo "== extension search in /usr/include =="
-  hyperfine --warmup 3 --shell bash \
+  hyperfine --warmup 3 --ignore-failure --shell bash \
     "$FFIND -e h /usr/include" \
     "$FD -e h '' /usr/include" \
     "$FIND /usr/include -name '*.h'"

@@ -37,9 +37,9 @@ hyperfine --warmup 3 'ffind python /usr/share' 'fd python /usr/share' 'find /usr
 
 | Tool | Mean Wall Time [ms] | Memory Peak | Relative Speed |
 |:---|---:|---:|:---|
-| **`ffind`** | **16.4 ± 1.2** | **6.5 MiB** | **fastest** |
-| `fd` | 51.3 ± 3.8 | 74.2 MiB | 3.1x slower (11.4x more RAM) |
-| `find` | 181.0 ± 3.8 | 10.0 MiB | 11.0x slower |
+| **`ffind`** | **13.0 ± 0.8** | **10.8 MiB** | **fastest** |
+| `fd` | 37.0 ± 4.0 | 47.6 MiB | 2.8x slower (4.4x more RAM) |
+| `find` | 155.5 ± 8.6 | 10.0 MiB | 11.9x slower |
 
 ### 2. Extension search in `/usr/include` (`-e h`)
 
@@ -49,9 +49,9 @@ hyperfine --warmup 3 'ffind -e h /usr/include' 'fd -e h "" /usr/include' 'find /
 
 | Tool | Mean Wall Time [ms] | Relative Speed |
 |:---|---:|---:|
-| **`ffind`** | **11.1 ± 0.9** | **fastest** |
-| `fd` | 13.9 ± 1.2 | 1.25x slower |
-| `find` | 28.0 ± 0.6 | 2.5x slower |
+| **`ffind`** | **11.0 ± 0.8** | **fastest** |
+| `fd` | 15.6 ± 2.4 | 1.4x slower |
+| `find` | 31.9 ± 3.8 | 2.9x slower |
 
 ## Installation
 
